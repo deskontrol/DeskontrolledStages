@@ -789,6 +789,7 @@ fn render_cue_table_module(
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 ui.set_width(table_w);
+                ui.set_max_height(avail_h);
                 egui::Frame::new()
                     .fill(MA_VOID)
                     .stroke(Stroke::new(1.0_f32, MA_BORDER))
@@ -809,7 +810,7 @@ fn render_cue_table_module(
                         });
                         ui.separator();
 
-                        let list_h = (avail_h - 32.0).max(40.0);
+                        let list_h = (ui.available_height() - 6.0).clamp(24.0, (avail_h - 32.0).max(24.0));
                         egui::ScrollArea::vertical()
                             .id_salt(format!("ws_cuetable_{widget_id}"))
                             .max_height(list_h)
@@ -892,8 +893,9 @@ fn render_cue_table_module(
         ui.vertical(|ui| {
             ui.set_width(side_w);
             ui.spacing_mut().item_spacing.y = 5.0;
-            let go_h = ((avail_h - 32.0) * 0.52).clamp(32.0, 96.0);
-            let back_h = ((avail_h - 32.0) * 0.44).clamp(28.0, 80.0);
+            let usable_btn_h = (avail_h - 30.0).max(48.0);
+            let go_h = (usable_btn_h * 0.54).clamp(26.0, 96.0);
+            let back_h = (usable_btn_h - go_h).clamp(22.0, 80.0);
 
             let go_btn = egui::Button::new(
                 egui::RichText::new("▶\nGO")
@@ -1080,8 +1082,10 @@ fn render_scenes_tiles_module(
     let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(48.0, 96.0);
     let tile_h = ((avail_h - 24.0) / 2.2).clamp(42.0, 62.0);
 
+    let scroll_h = ui.available_height().max(24.0);
     egui::ScrollArea::vertical()
         .id_salt(format!("ws_sctiles_{widget_id}"))
+        .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new(format!("ws_sctile_grid_{widget_id}"))
@@ -1203,6 +1207,7 @@ fn render_fx_scenes_module(
 
     egui::ScrollArea::vertical()
         .id_salt(format!("ws_fxsc_{widget_id}"))
+        .max_height(avail_h.max(24.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new(format!("ws_fxsc_grid_{widget_id}"))
@@ -1410,9 +1415,10 @@ fn render_fx_layers_module(
         }
     });
     ui.add_space(4.0);
+    let list_h = ui.available_height().max(24.0);
     egui::ScrollArea::vertical()
         .id_salt(format!("ws_fxlay_{widget_id}"))
-        .max_height((avail_h - 36.0).max(40.0))
+        .max_height(list_h)
         .show(ui, |ui| {
             if ctx.fx_instances.is_empty() {
                 ui.label(egui::RichText::new("Sin capas FX activas.").size(10.5).color(MA_DIM));

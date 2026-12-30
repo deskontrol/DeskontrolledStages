@@ -573,16 +573,33 @@ fn render_minimized_bar(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let expand_btn = egui::Button::new(
-                egui::RichText::new("▲ Faders")
-                    .size(10.0)
-                    .strong()
-                    .color(MA_YELLOW),
-            )
-            .fill(MA_KEY)
-            .stroke(Stroke::new(1.0_f32, MA_YELLOW))
-            .min_size(Vec2::new(72.0, 22.0));
-            if ui.add(expand_btn).on_hover_text("Expandir barra de faders").clicked() {
+            let (expand_rect, expand_resp) =
+                ui.allocate_exact_size(Vec2::new(76.0, 22.0), Sense::click());
+            let ep = ui.painter();
+            ep.rect(
+                expand_rect,
+                CornerRadius::same(4),
+                if expand_resp.hovered() { MA_KEY_HOVER } else { MA_KEY },
+                Stroke::new(1.0_f32, MA_YELLOW),
+                StrokeKind::Inside,
+            );
+            let ec = Pos2::new(expand_rect.left() + 13.0, expand_rect.center().y);
+            ep.line_segment(
+                [Pos2::new(ec.x - 4.0, ec.y + 2.0), Pos2::new(ec.x, ec.y - 2.5)],
+                Stroke::new(1.6_f32, MA_YELLOW),
+            );
+            ep.line_segment(
+                [Pos2::new(ec.x, ec.y - 2.5), Pos2::new(ec.x + 4.0, ec.y + 2.0)],
+                Stroke::new(1.6_f32, MA_YELLOW),
+            );
+            ep.text(
+                Pos2::new(expand_rect.left() + 24.0, expand_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Faders",
+                FontId::proportional(10.0),
+                MA_YELLOW,
+            );
+            if expand_resp.on_hover_text("Expandir barra de faders").clicked() {
                 dock_state.minimized = false;
             }
             if faders.len() < 16
@@ -870,12 +887,15 @@ fn render_expanded_wing(
             Stroke::new(1.0_f32, if min_resp.hovered() { MA_YELLOW } else { MA_BORDER }),
             StrokeKind::Inside,
         );
-        mp.text(
-            min_rect.center(),
-            Align2::CENTER_CENTER,
-            "▼",
-            FontId::proportional(10.0),
-            if min_resp.hovered() { MA_YELLOW } else { MA_MUTED },
+        let min_col = if min_resp.hovered() { MA_YELLOW } else { MA_MUTED };
+        let c = min_rect.center();
+        mp.line_segment(
+            [Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x, c.y + 2.5)],
+            Stroke::new(1.6_f32, min_col),
+        );
+        mp.line_segment(
+            [Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x + 4.0, c.y - 2.0)],
+            Stroke::new(1.6_f32, min_col),
         );
         if min_resp.on_hover_text("Minimizar barra de faders").clicked() {
             dock_state.minimized = true;

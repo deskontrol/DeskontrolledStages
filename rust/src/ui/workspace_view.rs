@@ -360,15 +360,18 @@ pub fn show_workspace_view(
     let avail_h = avail.y.max(200.0);
     let gap = 6.0_f32;
     let total_rows = compute_grid_row_count(&widgets, ws_ui.edit_mode, 5);
-    let col_w = ((avail_w - gap * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32).max(24.0);
     let fit_rows = if ws_ui.edit_mode { total_rows.min(6) } else { total_rows.min(5) }.max(1);
     let row_h = ((avail_h - gap * (fit_rows as f32 - 1.0)) / fit_rows as f32).clamp(74.0, 140.0);
     let canvas_h = total_rows as f32 * row_h + (total_rows.saturating_sub(1)) as f32 * gap;
     let need_scroll = canvas_h > avail_h + 2.0;
+    let canvas_w = if need_scroll { (avail_w - 10.0).max(340.0) } else { avail_w };
+    let col_w = ((canvas_w - gap * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32).max(24.0);
 
     let mut render_canvas = |ui: &mut egui::Ui| {
+        // Capture the active ScrollArea/panel clip rect BEFORE any child scope mutates clipping.
+        let scroll_clip = ui.clip_rect();
         let (canvas_rect, _) =
-            ui.allocate_exact_size(Vec2::new(avail_w, canvas_h.max(avail_h)), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h.max(avail_h)), Sense::hover());
 
         // Compute cell rect helper
         let cell_rect = |col: i32, row: i32, cs: i32, rs: i32| -> Rect {
@@ -383,6 +386,9 @@ pub fn show_workspace_view(
         if ws_ui.edit_mode {
             for (ec, er) in empty_cells(&widgets, total_rows) {
                 let r = cell_rect(ec, er, 1, 1);
+                if !r.intersects(scroll_clip) {
+                    continue;
+                }
                 let resp = ui.interact(
                     r,
                     ui.id().with(("ws_empty_cell", ec, er)),
@@ -445,6 +451,9 @@ pub fn show_workspace_view(
         // Render every positioned module inside its exact MA3 grid rect
         for w in &widgets {
             let rect = cell_rect(w.col, w.row, w.col_span, w.row_span);
+            if !rect.intersects(scroll_clip) {
+                continue;
+            }
             let is_sel = ws_ui.edit_mode && ws_ui.selected_widget_id.as_deref() == Some(w.id.as_str());
             let is_dragging = ws_ui
                 .drag
@@ -511,34 +520,36 @@ pub fn show_workspace_view(
                     MA_DIM,
                 );
 
-                // Drag-to-move interaction on header bar
-                let hdr_resp = ui.interact(
-                    hdr_rect,
-                    ui.id().with(("ws_mod_hdr", &w.id)),
-                    Sense::click_and_drag(),
-                );
-                if hdr_resp.clicked() || hdr_resp.drag_started() {
-                    ws_ui.selected_widget_id = Some(w.id.clone());
-                }
-                if hdr_resp.drag_started() {
-                    if let Some(pos) = hdr_resp.interact_pointer_pos() {
-                        ws_ui.drag = Some(GridDragState {
-                            widget_id: w.id.clone(),
-                            kind: DragKind::Move,
-                            start_pointer: pos,
-                            orig_col: w.col,
-                            orig_row: w.row,
-                            orig_col_span: w.col_span,
-                            orig_row_span: w.row_span,
-                            preview_col: w.col,
-                            preview_row: w.row,
-                            preview_col_span: w.col_span,
-                            preview_row_span: w.row_span,
-                        });
+                // Drag-to-move interaction on header bar (only when visible inside ScrollArea)
+                if hdr_rect.intersects(scroll_clip) {
+                    let hdr_resp = ui.interact(
+                        hdr_rect,
+                        ui.id().with(("ws_mod_hdr", &w.id)),
+                        Sense::click_and_drag(),
+                    );
+                    if hdr_resp.clicked() || hdr_resp.drag_started() {
+                        ws_ui.selected_widget_id = Some(w.id.clone());
                     }
-                }
-                if hdr_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    if hdr_resp.drag_started() {
+                        if let Some(pos) = hdr_resp.interact_pointer_pos() {
+                            ws_ui.drag = Some(GridDragState {
+                                widget_id: w.id.clone(),
+                                kind: DragKind::Move,
+                                start_pointer: pos,
+                                orig_col: w.col,
+                                orig_row: w.row,
+                                orig_col_span: w.col_span,
+                                orig_row_span: w.row_span,
+                                preview_col: w.col,
+                                preview_row: w.row,
+                                preview_col_span: w.col_span,
+                                preview_row_span: w.row_span,
+                            });
+                        }
+                    }
+                    if hdr_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
                 }
             }
 
@@ -551,14 +562,16 @@ pub fn show_workspace_view(
             let cw = content_rect.width().max(40.0);
             let ch = content_rect.height().max(24.0);
 
-            if !is_dragging {
+            let body_clip = scroll_clip.intersect(content_rect);
+            if !is_dragging && body_clip.is_positive() {
                 let mut child_action: Option<WorkspaceAction> = None;
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(content_rect)
                         .id_salt(format!("ws_mod_body_{}", w.id)),
                     |ui| {
-                        ui.set_clip_rect(content_rect);
+                        // Intersect with outer ScrollArea clip rect so scrolled modules never bleed over toolbar/faders.
+                        ui.set_clip_rect(body_clip);
                         child_action = render_compact_module(
                             ui,
                             &w.id,
@@ -582,6 +595,9 @@ pub fn show_workspace_view(
                     Pos2::new(rect.right() - corner_size, rect.bottom() - corner_size),
                     rect.max,
                 );
+                if !handle_rect.intersects(scroll_clip) {
+                    continue;
+                }
                 let h_resp = ui.interact(
                     handle_rect,
                     ui.id().with(("ws_mod_rsz", &w.id)),
@@ -702,6 +718,7 @@ pub fn show_workspace_view(
     if need_scroll {
         egui::ScrollArea::vertical()
             .id_salt("workspace_ma3_scroll")
+            .max_height(avail_h)
             .auto_shrink([false, false])
             .show(ui, |ui| render_canvas(ui));
     } else {
