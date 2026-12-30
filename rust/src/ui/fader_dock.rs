@@ -50,6 +50,7 @@ pub enum FaderDockAction {
     SetMasterDimmer(u8),
     FullOnAll,
     ToggleBlackout,
+    SwitchPage(usize),
 }
 
 /// Hardware ladder-style vertical fader matching the bottom fader wing in the reference console.
@@ -310,6 +311,7 @@ pub fn show_ws_fader_dock(
     global_bpm: f64,
     master_dimmer: u8,
     blackout: bool,
+    active_page: usize,
 ) -> Option<FaderDockAction> {
     let mut action: Option<FaderDockAction> = None;
 
@@ -325,9 +327,9 @@ pub fn show_ws_fader_dock(
         )
         .show(ctx, |ui| {
             if dock_state.minimized {
-                render_minimized_bar(ui, dock_state, faders, global_bpm, master_dimmer, blackout, &mut action);
+                render_minimized_bar(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, &mut action);
             } else {
-                render_expanded_wing(ui, dock_state, faders, global_bpm, master_dimmer, blackout, &mut action);
+                render_expanded_wing(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, &mut action);
             }
         });
 
@@ -510,17 +512,28 @@ fn render_minimized_bar(
     global_bpm: f64,
     master_dimmer: u8,
     blackout: bool,
+    active_page: usize,
     action: &mut Option<FaderDockAction>,
 ) {
     let active_count = faders.iter().filter(|f| f.active || f.flash).count();
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
             egui::RichText::new("FADERS MA3")
                 .size(10.0)
                 .strong()
                 .color(MA_YELLOW),
         );
+        for pg in 0..4usize {
+            let sel = pg == active_page;
+            if mini_key(ui, &format!("P{}", pg + 1), Vec2::new(22.0, 18.0), sel, MA_CYAN)
+                .on_hover_text(format!("Página de faders {}", pg + 1))
+                .clicked()
+                && !sel
+            {
+                *action = Some(FaderDockAction::SwitchPage(pg));
+            }
+        }
         ui.label(
             egui::RichText::new(format!("{active_count}/{} activos", faders.len()))
                 .size(10.0)
@@ -620,12 +633,13 @@ fn render_expanded_wing(
     global_bpm: f64,
     master_dimmer: u8,
     blackout: bool,
+    active_page: usize,
     action: &mut Option<FaderDockAction>,
 ) {
     let total_w = ui.available_width();
     let total_h = ui.available_height().max(134.0);
-    // Reserve fixed right-side controls: [+/- rail 28] [gap 6] [Speed 62] [gap 6] [Master 62] [gap 6] [Min 22]
-    let right_reserved = 212.0_f32;
+    // Reserve fixed right-side controls: [Pages+ +/- rail 34] [gap 6] [Speed 62] [gap 6] [Master 62] [gap 6] [Min 22]
+    let right_reserved = 218.0_f32;
     let bank_w = (total_w - right_reserved - 8.0).max(200.0);
     let slot_w = 72.0_f32;
     let track_h = (total_h - 46.0).clamp(72.0, 102.0);
@@ -759,18 +773,28 @@ fn render_expanded_wing(
             },
         );
 
-        // ── Slim +/- Fader Bank Controls ──
+        // ── Slim Pages (P1-P4) + +/- Fader Bank Controls ──
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            ui.add_space(track_h * 0.35);
-            if mini_key(ui, "+", Vec2::new(26.0, 26.0), false, MA_GREEN)
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for pg in 0..4usize {
+                let sel = pg == active_page;
+                if mini_key(ui, &format!("P{}", pg + 1), Vec2::new(30.0, 16.0), sel, MA_CYAN)
+                    .on_hover_text(format!("Página de faders {}", pg + 1))
+                    .clicked()
+                    && !sel
+                {
+                    *action = Some(FaderDockAction::SwitchPage(pg));
+                }
+            }
+            ui.add_space(4.0);
+            if mini_key(ui, "+", Vec2::new(30.0, 22.0), false, MA_GREEN)
                 .on_hover_text("Añadir slot de fader (máx. 16)")
                 .clicked()
                 && faders.len() < 16
             {
                 *action = Some(FaderDockAction::AddSlot);
             }
-            if mini_key(ui, "−", Vec2::new(26.0, 26.0), false, MA_RED)
+            if mini_key(ui, "−", Vec2::new(30.0, 22.0), false, MA_RED)
                 .on_hover_text("Quitar último fader (mín. 1)")
                 .clicked()
                 && faders.len() > 1

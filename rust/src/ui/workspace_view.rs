@@ -20,28 +20,47 @@ use eframe::egui::{
 pub struct ModuleMeta {
     pub widget_type: &'static str,
     pub label: &'static str,
+    pub category: &'static str,
     pub description: &'static str,
     pub default_col_span: i32,
     pub default_row_span: i32,
 }
 
-/// Catalog of grid-placeable Workspace modules (`ma3-faders` is permanently docked at bottom).
-pub const WORKSPACE_MODULE_CATALOG: [ModuleMeta; 15] = [
-    ModuleMeta { widget_type: "master", label: "Master & Blackout", description: "Pad Blackout, fader dimmer vertical, Full On y Fade Time", default_col_span: 3, default_row_span: 3 },
-    ModuleMeta { widget_type: "wolfmix-fx", label: "FX", description: "Racks Color/Move/Beam/Ópt, espectro vivo y encoders Speed/Size", default_col_span: 4, default_row_span: 3 },
-    ModuleMeta { widget_type: "cue-editor", label: "Cue Table", description: "Tabla compacta de cues con botones altos GO / BACK", default_col_span: 5, default_row_span: 3 },
-    ModuleMeta { widget_type: "scenes", label: "Escenas", description: "Botonera numerada compacta con halo de color y barra de nivel", default_col_span: 3, default_row_span: 2 },
-    ModuleMeta { widget_type: "executors", label: "Ejecutores", description: "Matriz densa de pads luminosos para escenas y presets FX", default_col_span: 6, default_row_span: 2 },
-    ModuleMeta { widget_type: "fx-scenes", label: "Escenas FX", description: "Tiles dedicados para disparar escenas solo de animación", default_col_span: 3, default_row_span: 2 },
-    ModuleMeta { widget_type: "param-scenes", label: "Escenas por parámetro", description: "Tiles compactos filtrables por Int, Color, Pos, Ópt o FX", default_col_span: 6, default_row_span: 2 },
-    ModuleMeta { widget_type: "cuelists", label: "CueLists", description: "Lista de CueLists con transporte rápido Back / Go / Pause / Off", default_col_span: 4, default_row_span: 2 },
-    ModuleMeta { widget_type: "stage", label: "Escenario", description: "Vista 2D en vivo con haces y puntería interactiva", default_col_span: 5, default_row_span: 3 },
-    ModuleMeta { widget_type: "dimmers", label: "Dimmers", description: "Faders verticales compactos individuales por foco", default_col_span: 5, default_row_span: 2 },
-    ModuleMeta { widget_type: "swatches", label: "Colores", description: "Paleta de colores rápidos a un toque", default_col_span: 3, default_row_span: 2 },
-    ModuleMeta { widget_type: "fx", label: "Capas FX", description: "Stack de capas FX activas y disparo rápido", default_col_span: 4, default_row_span: 2 },
-    ModuleMeta { widget_type: "mix-control", label: "Mezcla & Tempo", description: "Regla HTP/LTP global, contadores y BPM/TAP", default_col_span: 4, default_row_span: 2 },
-    ModuleMeta { widget_type: "patch", label: "Focos / Patch", description: "Tabla editable rápida con nombre y dirección DMX", default_col_span: 6, default_row_span: 3 },
-    ModuleMeta { widget_type: "dmx", label: "Monitor DMX", description: "Matriz en vivo 32×16 del universo Art-Net", default_col_span: 5, default_row_span: 2 },
+/// Catalog of grid-placeable Workspace modules (`ma3-faders` with Pages P1-P4 is docked at bottom).
+pub const WORKSPACE_MODULE_CATALOG: [ModuleMeta; 29] = [
+    // Directo / Live
+    ModuleMeta { widget_type: "master", label: "Master & Blackout", category: "Directo", description: "Pad Blackout, fader dimmer vertical, Full On y Fade Time", default_col_span: 3, default_row_span: 3 },
+    ModuleMeta { widget_type: "xkeys", label: "Xkeys / Bumps", category: "Directo", description: "Botones momentáneos Blinder, Strobe, Flash, Freeze y Go/Off", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "executors", label: "Ejecutores", category: "Directo", description: "Matriz densa de pads luminosos para escenas y presets FX", default_col_span: 6, default_row_span: 2 },
+    ModuleMeta { widget_type: "cue-editor", label: "Cue Table", category: "Directo", description: "Tabla compacta de cues con botones altos GO / BACK", default_col_span: 5, default_row_span: 3 },
+    ModuleMeta { widget_type: "cuelists", label: "CueLists", category: "Directo", description: "Lista de CueLists con transporte rápido Back / Go / Pause / Off", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "layout-view", label: "Layout View", category: "Directo", description: "Lienzo libre estilo MA3 con focos y botones táctiles movibles", default_col_span: 6, default_row_span: 3 },
+    ModuleMeta { widget_type: "stage", label: "Escenario", category: "Directo", description: "Vista 2D en vivo con haces y puntería interactiva", default_col_span: 5, default_row_span: 3 },
+    // Pools
+    ModuleMeta { widget_type: "groups", label: "Groups Pool", category: "Pools", description: "Grupos automáticos (Pares/Impares/Zonas) y personalizados", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "scenes", label: "Escenas", category: "Pools", description: "Botonera numerada compacta con halo de color y barra de nivel", default_col_span: 3, default_row_span: 2 },
+    ModuleMeta { widget_type: "fx-scenes", label: "Escenas FX", category: "Pools", description: "Tiles dedicados para disparar escenas solo de animación", default_col_span: 3, default_row_span: 2 },
+    ModuleMeta { widget_type: "param-scenes", label: "Escenas por parámetro", category: "Pools", description: "Tiles compactos filtrables por Int, Color, Pos, Ópt o FX", default_col_span: 6, default_row_span: 2 },
+    ModuleMeta { widget_type: "swatches", label: "Colores", category: "Pools", description: "Paleta de colores rápidos a un toque", default_col_span: 3, default_row_span: 2 },
+    ModuleMeta { widget_type: "macros", label: "Macros Pool", category: "Pools", description: "Macros multi-paso y snapshots ejecutables en un toque", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "smart-view", label: "Smart View GDTF", category: "Pools", description: "Gobos, prismas y ruedas reales leídos del perfil GDTF", default_col_span: 4, default_row_span: 2 },
+    // Control / Programación
+    ModuleMeta { widget_type: "fixture-sheet", label: "Fixture Sheet", category: "Control", description: "Tabla en vivo por foco: Dim, Color, UV, Shutter, DMX y SRC", default_col_span: 6, default_row_span: 3 },
+    ModuleMeta { widget_type: "encoders", label: "Encoder Bar", category: "Control", description: "Encoders Dim/R/G/B/UV/Shutter para focos seleccionados", default_col_span: 5, default_row_span: 2 },
+    ModuleMeta { widget_type: "position-xy", label: "Posición XY", category: "Control", description: "Pad Pan/Tilt 2D y presets de puntería guardables", default_col_span: 5, default_row_span: 3 },
+    ModuleMeta { widget_type: "matricks", label: "MAtricks", category: "Control", description: "Groups, Blocks, Wings, Phase e Invert para abanicos y FX", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "dimmers", label: "Dimmers", category: "Control", description: "Faders verticales compactos individuales por foco", default_col_span: 5, default_row_span: 2 },
+    ModuleMeta { widget_type: "cmdline", label: "Command Line", category: "Control", description: "Línea de comandos MA3 (1 THRU 4 AT 80, GO, BPM, PAGE...)", default_col_span: 5, default_row_span: 2 },
+    ModuleMeta { widget_type: "patch", label: "Focos / Patch", category: "Control", description: "Tabla editable rápida con nombre y dirección DMX", default_col_span: 6, default_row_span: 3 },
+    ModuleMeta { widget_type: "dmx", label: "Monitor DMX", category: "Control", description: "Matriz en vivo 32×16 del universo Art-Net", default_col_span: 5, default_row_span: 2 },
+    // FX / Tiempo
+    ModuleMeta { widget_type: "wolfmix-fx", label: "FX", category: "FX/Tiempo", description: "Racks Color/Move/Beam/Ópt, espectro vivo y encoders Speed/Size", default_col_span: 4, default_row_span: 3 },
+    ModuleMeta { widget_type: "phaser", label: "Phaser / Wave", category: "FX/Tiempo", description: "Editor visual de forma de onda y pasos por capa FX", default_col_span: 5, default_row_span: 3 },
+    ModuleMeta { widget_type: "fx", label: "Capas FX", category: "FX/Tiempo", description: "Stack de capas FX activas y disparo rápido", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "speed-masters", label: "Speed Masters", category: "FX/Tiempo", description: "Faders BPM, Rate Move/Color/Beam y Fade Rate", default_col_span: 5, default_row_span: 2 },
+    ModuleMeta { widget_type: "mix-control", label: "Mezcla & Tempo", category: "FX/Tiempo", description: "Regla HTP/LTP global, contadores y BPM/TAP", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "clock", label: "Clock / Timer", category: "FX/Tiempo", description: "Reloj de cabina, cronómetro de show y cuenta atrás", default_col_span: 4, default_row_span: 2 },
+    ModuleMeta { widget_type: "timecode", label: "Timecode", category: "FX/Tiempo", description: "Disparo automático de cues/macros/escenas por tiempo", default_col_span: 5, default_row_span: 3 },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +87,7 @@ struct GridDragState {
 pub struct WorkspaceUiState {
     pub edit_mode: bool,
     pub picker_open: bool,
+    pub picker_category: String,
     pub pending_slot: Option<(i32, i32)>,
     pub selected_widget_id: Option<String>,
     pub new_ws_name: String,
@@ -80,6 +100,7 @@ impl Default for WorkspaceUiState {
         Self {
             edit_mode: false,
             picker_open: false,
+            picker_category: "Todos".to_string(),
             pending_slot: None,
             selected_widget_id: None,
             new_ws_name: String::new(),
@@ -737,69 +758,104 @@ pub fn show_workspace_view(
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(520.0)
+            .default_width(548.0)
             .show(ui.ctx(), |ui| {
-                ui.label(egui::RichText::new(slot_label).size(10.5).color(MA_CYAN));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(slot_label).size(10.5).color(MA_CYAN));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{} módulos", WORKSPACE_MODULE_CATALOG.len())).size(9.5).color(MA_DIM));
+                    });
+                });
                 ui.add_space(4.0);
-                egui::Grid::new("ws_picker_grid")
-                    .num_columns(3)
-                    .spacing([6.0, 6.0])
-                    .show(ui, |ui| {
-                        for (i, m) in WORKSPACE_MODULE_CATALOG.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 56.0), Sense::click());
-                            let p = ui.painter();
-                            p.rect(
-                                r,
-                                CornerRadius::same(6),
-                                if resp.hovered() { MA_KEY_HOVER } else { MA_VOID },
-                                Stroke::new(1.0_f32, if resp.hovered() { MA_YELLOW } else { MA_BORDER }),
-                                StrokeKind::Inside,
-                            );
-                            p.text(
-                                Pos2::new(r.left() + 8.0, r.top() + 14.0),
-                                Align2::LEFT_CENTER,
-                                m.label,
-                                FontId::proportional(11.0),
-                                if resp.hovered() { MA_YELLOW } else { MA_TEXT },
-                            );
-                            p.text(
-                                Pos2::new(r.right() - 8.0, r.top() + 14.0),
-                                Align2::RIGHT_CENTER,
-                                format!("{}×{}", m.default_col_span, m.default_row_span),
-                                FontId::monospace(9.0),
-                                MA_DIM,
-                            );
-                            let desc: String = m.description.chars().take(38).collect();
-                            p.text(
-                                Pos2::new(r.left() + 8.0, r.top() + 36.0),
-                                Align2::LEFT_CENTER,
-                                desc,
-                                FontId::proportional(8.8),
-                                MA_MUTED,
-                            );
-                            if resp.on_hover_text(m.description).clicked() {
-                                let new_id = format!("w-{}-{}", m.widget_type, now_ms());
-                                let new_w = build_widget_at_slot(
-                                    new_id.clone(),
-                                    m.widget_type,
-                                    m.label,
-                                    m.default_col_span,
-                                    m.default_row_span,
-                                    ws_ui.pending_slot,
-                                    &widgets,
-                                );
-                                let mut next = widgets.clone();
-                                next.push(new_w);
-                                resolve_collisions(&mut next, &new_id);
-                                ws_ui.selected_widget_id = Some(new_id);
-                                ws_ui.pending_slot = None;
-                                ws_ui.picker_open = false;
-                                widgets_edit = Some(next);
-                            }
-                            if (i + 1) % 3 == 0 {
-                                ui.end_row();
-                            }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for cat in ["Todos", "Directo", "Pools", "Control", "FX/Tiempo"] {
+                        let sel = ws_ui.picker_category == cat;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(cat)
+                                        .size(9.8)
+                                        .strong()
+                                        .color(if sel { Color32::BLACK } else { MA_TEXT }),
+                                )
+                                .fill(if sel { MA_YELLOW } else { MA_KEY }),
+                            )
+                            .clicked()
+                        {
+                            ws_ui.picker_category = cat.to_string();
                         }
+                    }
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ws_picker_scroll")
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        let filtered: Vec<&ModuleMeta> = WORKSPACE_MODULE_CATALOG
+                            .iter()
+                            .filter(|m| ws_ui.picker_category == "Todos" || m.category == ws_ui.picker_category)
+                            .collect();
+                        egui::Grid::new("ws_picker_grid")
+                            .num_columns(3)
+                            .spacing([6.0, 6.0])
+                            .show(ui, |ui| {
+                                for (i, m) in filtered.iter().enumerate() {
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(168.0, 56.0), Sense::click());
+                                    let p = ui.painter();
+                                    p.rect(
+                                        r,
+                                        CornerRadius::same(6),
+                                        if resp.hovered() { MA_KEY_HOVER } else { MA_VOID },
+                                        Stroke::new(1.0_f32, if resp.hovered() { MA_YELLOW } else { MA_BORDER }),
+                                        StrokeKind::Inside,
+                                    );
+                                    p.text(
+                                        Pos2::new(r.left() + 8.0, r.top() + 14.0),
+                                        Align2::LEFT_CENTER,
+                                        m.label,
+                                        FontId::proportional(10.6),
+                                        if resp.hovered() { MA_YELLOW } else { MA_TEXT },
+                                    );
+                                    p.text(
+                                        Pos2::new(r.right() - 8.0, r.top() + 14.0),
+                                        Align2::RIGHT_CENTER,
+                                        format!("{}×{}", m.default_col_span, m.default_row_span),
+                                        FontId::monospace(9.0),
+                                        MA_DIM,
+                                    );
+                                    let desc: String = m.description.chars().take(38).collect();
+                                    p.text(
+                                        Pos2::new(r.left() + 8.0, r.top() + 36.0),
+                                        Align2::LEFT_CENTER,
+                                        desc,
+                                        FontId::proportional(8.6),
+                                        MA_MUTED,
+                                    );
+                                    if resp.on_hover_text(format!("[{}] {}", m.category, m.description)).clicked() {
+                                        let new_id = format!("w-{}-{}", m.widget_type, now_ms());
+                                        let new_w = build_widget_at_slot(
+                                            new_id.clone(),
+                                            m.widget_type,
+                                            m.label,
+                                            m.default_col_span,
+                                            m.default_row_span,
+                                            ws_ui.pending_slot,
+                                            &widgets,
+                                        );
+                                        let mut next = widgets.clone();
+                                        next.push(new_w);
+                                        resolve_collisions(&mut next, &new_id);
+                                        ws_ui.selected_widget_id = Some(new_id);
+                                        ws_ui.pending_slot = None;
+                                        ws_ui.picker_open = false;
+                                        widgets_edit = Some(next);
+                                    }
+                                    if (i + 1) % 3 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
                     });
             });
         if !open {

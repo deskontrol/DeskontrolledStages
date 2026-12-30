@@ -55,6 +55,39 @@ pub enum WorkspaceAction {
         index: Option<usize>,
     },
     SelectCueList(String),
+    SelectFixtures(Vec<String>),
+    PatchFixtureValues {
+        fixture_ids: Vec<String>,
+        dim: Option<u8>,
+        rgb: Option<(u8, u8, u8, u8)>,
+        shutter: Option<u8>,
+        raw_updates: Vec<(u16, u8)>,
+    },
+    SetFixtureDimMap(Vec<(String, u8)>),
+    SetFixtureColorMap(Vec<(String, u8, u8, u8, u8)>),
+    ApplyAimBatch {
+        fixture_ids: Vec<String>,
+        aim_x: f32,
+        aim_y: f32,
+        fan: f32,
+    },
+    RunMacro(String),
+    ExecuteCli(String),
+    SetRackRate {
+        rack: String,
+        rate: f32,
+    },
+    ToggleFreeze,
+    TriggerBump {
+        id: String,
+        label: String,
+        dim: Option<u8>,
+        rgb: Option<(u8, u8, u8, u8)>,
+        shutter: Option<u8>,
+    },
+    ReleaseBump,
+    StopAllFx,
+    CueActiveTransport(String),
 }
 
 pub struct WorkspaceCtx<'a> {
@@ -73,6 +106,8 @@ pub struct WorkspaceCtx<'a> {
     pub scene_faders: &'a HashMap<String, (u8, bool, i64)>,
     pub active_scene_id: Option<&'a str>,
     pub selected_fixture_id: &'a mut Option<String>,
+    pub selected_fixture_ids: &'a mut Vec<String>,
+    pub ma3_tools: &'a mut crate::ui::ma3_tools::Ma3ToolsState,
     pub fx_rack_tab: &'a mut String,
     pub stage_edit_mode: bool,
     pub stage_drag: &'a mut StageDragState,
@@ -408,6 +443,21 @@ pub fn render_compact_module(
         "mix-control" => render_mix_control_module(ui, ctx, &mut action),
         "patch" => render_patch_module(ui, widget_id, avail_h, ctx, &mut action),
         "dmx" => render_dmx_heatmap_module(ui, avail_w, avail_h, ctx),
+        // ── Extended grandMA3 modules ──
+        "groups" => crate::ui::ma3_extra_modules::render_groups_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "fixture-sheet" => crate::ui::ma3_extra_modules::render_fixture_sheet_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "xkeys" => crate::ui::ma3_extra_modules::render_xkeys_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "position-xy" => crate::ui::ma3_extra_modules::render_position_xy_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "smart-view" => crate::ui::ma3_extra_modules::render_smart_view_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "matricks" => crate::ui::ma3_extra_modules::render_matricks_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "encoders" => crate::ui::ma3_extra_modules::render_encoders_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "macros" => crate::ui::ma3_extra_modules::render_macros_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "speed-masters" => crate::ui::ma3_extra_modules::render_speed_masters_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "clock" => crate::ui::ma3_extra_modules::render_clock_module(ui, widget_id, avail_w, avail_h, ctx),
+        "cmdline" => crate::ui::ma3_extra_modules::render_cmdline_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "phaser" => crate::ui::ma3_extra_modules::render_phaser_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "layout-view" => crate::ui::ma3_extra_modules::render_layout_view_module(ui, widget_id, avail_w, avail_h, ctx, &mut action),
+        "timecode" => crate::ui::ma3_extra_modules::render_timecode_module(ui, widget_id, avail_w, avail_h, ctx),
         _ => {
             ui.label(egui::RichText::new(format!("Módulo: {widget_type}")).size(11.0).color(MA_MUTED));
         }

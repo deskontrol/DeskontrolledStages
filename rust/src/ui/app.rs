@@ -1,5 +1,5 @@
 use crate::dmx::{get_available_interfaces, is_valid_ipv4, is_valid_port, is_valid_universe, lerp_values_map, DMX_UNIVERSE_SIZE};
-use crate::fx_engine::{fx_instance_from_preset, FxClockOptions};
+use crate::fx_engine::{fx_instance_from_preset, infer_wolfmix_rack, FxClockOptions};
 use crate::mixer::trigger_cue_list_transport;
 use crate::state::{
     build_template_project, is_safe_project_id, slugify_project_id, write_text_atomic, AppState,
@@ -12,10 +12,15 @@ use crate::ui::brand::{draw_ds_inline_wordmark, draw_neon_brand_line, load_windo
 use crate::ui::cues_view::{show_cues_view, CuesAction};
 use crate::ui::fader_dock::{show_ws_fader_dock, FaderDockAction, FaderDockState};
 use crate::ui::fx_view::{show_fx_view, FxAction};
+use crate::ui::ma3_tools::{
+    compute_auto_groups, parse_ma3_command, CliCommand, Ma3ToolsState, MacroStep, FADER_PAGE_COUNT,
+};
 use crate::ui::manual_view::{show_manual_view, ManualAction};
 use crate::ui::scenes_view::{show_scenes_view, SceneFilter, SceneViewAction};
 use crate::ui::settings_view::{show_settings_view, SettingsAction, SettingsFormState};
-use crate::ui::stage_plot::{show_stage_plot, StageDragState, StagePlotAction};
+use crate::ui::stage_plot::{
+    fixture_stage_pos, show_stage_plot, StageDragState, StagePlotAction, STAGE_H, STAGE_W,
+};
 use crate::ui::theme::{
     apply_console_theme, stages_font, DS_CYAN, MA_BAR, MA_BORDER, MA_CYAN, MA_DIM, MA_GREEN,
     MA_KEY, MA_MUTED, MA_PANEL, MA_RED, MA_SCREEN, MA_TEXT, MA_VOID, MA_YELLOW,
@@ -68,6 +73,7 @@ pub struct EscenaDmxApp {
     active_workspace_id: String,
     workspace_ui: WorkspaceUiState,
     fader_dock: FaderDockState,
+    ma3_tools: Ma3ToolsState,
     new_cue_scene_id: String,
     settings_form: SettingsFormState,
     show_stage_dock: bool,
@@ -129,6 +135,9 @@ impl EscenaDmxApp {
         let selected_fixture_ids = first_fix.iter().cloned().collect();
         let selection_anchor_id = first_fix.clone();
 
+        let tools_path = state.state_file_path().with_file_name("ma3-tools.json");
+        let ma3_tools = Ma3ToolsState::load_from_path(&tools_path);
+
         Self {
             state,
             rt,
@@ -143,6 +152,7 @@ impl EscenaDmxApp {
             active_workspace_id: active_ws,
             workspace_ui: WorkspaceUiState::default(),
             fader_dock: FaderDockState::default(),
+            ma3_tools,
             new_cue_scene_id: String::new(),
             settings_form,
             show_stage_dock: true,
@@ -548,6 +558,56 @@ impl eframe::App for EscenaDmxApp {
 
         self.handle_shortcuts(ctx, &scenes);
 
+        // Advance stopwatch, countdown, and timecode clocks; dispatch fired timecode events
+        let tc_fired = self.ma3_tools.tick(now_ms());
+        for ev in tc_fired {
+            match ev.action_kind.as_str() {
+                "cue-go" => {
+                    let st = Arc::clone(&self.state);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "go", None).await;
+                    });
+                }
+                "cue-back" => {
+                    let st = Arc::clone(&self.state);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "back", None).await;
+                    });
+                }
+                "cue-off" => {
+                    let st = Arc::clone(&self.state);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "off", None).await;
+                    });
+                }
+                "blackout" => {
+                    let st = Arc::clone(&self.state);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.blackout = Some(true);
+                        st.apply_state_patch(patch, Some("timecode".to_string())).await;
+                    });
+                }
+                "off-fx" => {
+                    self.handle_fx_action(FxAction::StopAll, &fx_presets, &fx_instances);
+                }
+                "macro" => {
+                    self.execute_ma3_macro(&ev.target_id);
+                }
+                "scene" => {
+                    if !ev.target_id.is_empty() {
+                        self.handle_scene_action(SceneViewAction::TriggerScene(ev.target_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let tools_path = self.state.state_file_path().with_file_name("ma3-tools.json");
+        self.ma3_tools.save_if_dirty(&tools_path);
+
         // Request smooth repaint rate (60Hz while animating/fading, 30Hz for live FX scene previews, 4Hz when idle)
         let has_fx_scene_preview = matches!(self.tab, ConsoleTab::Scenes | ConsoleTab::Workspace)
             && scenes.iter().any(|s| {
@@ -558,7 +618,7 @@ impl eframe::App for EscenaDmxApp {
             });
         if has_playback || self.active_fade.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if has_fx_scene_preview {
+        } else if has_fx_scene_preview || self.ma3_tools.needs_fast_repaint() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.settings_form.share_busy {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -879,6 +939,7 @@ impl eframe::App for EscenaDmxApp {
                 global_bpm,
                 master_dimmer,
                 blackout,
+                self.ma3_tools.data.active_fader_page,
             ) {
                 self.handle_fader_dock_action(dock_act);
             }
@@ -1282,6 +1343,8 @@ impl eframe::App for EscenaDmxApp {
                         scene_faders: &scene_faders,
                         active_scene_id: shared.active_scene_id.as_deref(),
                         selected_fixture_id: &mut self.selected_fixture_id,
+                        selected_fixture_ids: &mut self.selected_fixture_ids,
+                        ma3_tools: &mut self.ma3_tools,
                         fx_rack_tab: &mut self.fx_rack_tab,
                         stage_edit_mode: self.stage_edit_mode,
                         stage_drag: &mut self.stage_drag,
@@ -1296,7 +1359,7 @@ impl eframe::App for EscenaDmxApp {
                         default_palette: &default_palette,
                     };
                     if let Some(act) = show_workspace_view(ui, &mut self.workspace_ui, &mut wctx) {
-                        self.handle_workspace_action(act, &fx_presets, &fx_instances);
+                        self.handle_workspace_action(act, &fixtures, &scenes, &fx_presets, &fx_instances, global_bpm);
                     }
                 }
                 ConsoleTab::Settings => {
@@ -1768,8 +1831,11 @@ impl EscenaDmxApp {
     fn handle_workspace_action(
         &mut self,
         act: WorkspaceAction,
+        fixtures: &[crate::types::FixtureConfig],
+        scenes: &[ScenePreset],
         fx_presets: &[FxPreset],
         fx_instances: &[crate::types::FxInstance],
+        global_bpm: f64,
     ) {
         let st = Arc::clone(&self.state);
         match act {
@@ -1959,6 +2025,566 @@ impl EscenaDmxApp {
                     trigger_cue_list_transport(&st, &cue_list_id, &action, index).await;
                 });
             }
+            WorkspaceAction::SelectFixtures(ids) => {
+                self.selected_fixture_id = ids.first().cloned();
+                self.selection_anchor_id = ids.first().cloned();
+                self.selected_fixture_ids = ids;
+            }
+            WorkspaceAction::PatchFixtureValues { fixture_ids, dim, rgb, shutter, raw_updates } => {
+                self.active_fade = None;
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for fid in fixture_ids {
+                        let e = lv.entry(fid).or_insert_with(FixtureValues::off);
+                        if let Some(d) = dim {
+                            e.dim = d;
+                        }
+                        if let Some((r, g, b, uv)) = rgb {
+                            e.r = r;
+                            e.g = g;
+                            e.b = b;
+                            e.uv = uv;
+                        }
+                        if let Some(sh) = shutter {
+                            e.shutter = sh;
+                        }
+                        if !raw_updates.is_empty() {
+                            let map = e.raw.get_or_insert_with(HashMap::new);
+                            for &(off, val) in &raw_updates {
+                                map.insert(off, val);
+                            }
+                        }
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                });
+            }
+            WorkspaceAction::SetFixtureDimMap(entries) => {
+                self.active_fade = None;
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for (fid, d) in entries {
+                        lv.entry(fid).or_insert_with(FixtureValues::off).dim = d;
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                });
+            }
+            WorkspaceAction::SetFixtureColorMap(entries) => {
+                self.active_fade = None;
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for (fid, r, g, b, uv) in entries {
+                        let e = lv.entry(fid).or_insert_with(FixtureValues::off);
+                        e.r = r;
+                        e.g = g;
+                        e.b = b;
+                        e.uv = uv;
+                        if e.dim == 0 {
+                            e.dim = 220;
+                        }
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                });
+            }
+            WorkspaceAction::ApplyAimBatch { fixture_ids, aim_x, aim_y, fan } => {
+                let count = fixture_ids.len().max(1);
+                self.rt.spawn(async move {
+                    let mut list = st.shared.read().await.fixtures.clone().unwrap_or_default();
+                    for (i, fid) in fixture_ids.iter().enumerate() {
+                        if let Some(f) = list.iter_mut().find(|fx| &fx.id == fid) {
+                            let mut sp = fixture_stage_pos(f);
+                            let t = if count > 1 {
+                                (i as f32 / (count - 1) as f32) * 2.0 - 1.0
+                            } else {
+                                0.0
+                            };
+                            let ax = (aim_x + t * fan * 0.5).clamp(0.05, 0.95);
+                            let ay = aim_y.clamp(0.05, 0.98);
+                            sp.aim_x = (ax * STAGE_W) as f64;
+                            sp.aim_y = (ay * STAGE_H) as f64;
+                            f.stage_pos = Some(sp);
+                        }
+                    }
+                    let mut patch = empty_patch();
+                    patch.fixtures = Some(list);
+                    st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                });
+            }
+            WorkspaceAction::RunMacro(mac_id) => {
+                self.execute_ma3_macro(&mac_id);
+            }
+            WorkspaceAction::ExecuteCli(cmd_str) => {
+                self.execute_ma3_cli(&cmd_str, fixtures, scenes, fx_presets, fx_instances);
+            }
+            WorkspaceAction::SetRackRate { rack, rate } => {
+                let prev = match rack.as_str() {
+                    "move" => {
+                        let p = self.ma3_tools.rate_move_prev.max(0.1);
+                        self.ma3_tools.rate_move = rate;
+                        if rate > 0.01 {
+                            self.ma3_tools.rate_move_prev = rate;
+                        }
+                        p
+                    }
+                    "color" => {
+                        let p = self.ma3_tools.rate_color_prev.max(0.1);
+                        self.ma3_tools.rate_color = rate;
+                        if rate > 0.01 {
+                            self.ma3_tools.rate_color_prev = rate;
+                        }
+                        p
+                    }
+                    "beam" => {
+                        let p = self.ma3_tools.rate_beam_prev.max(0.1);
+                        self.ma3_tools.rate_beam = rate;
+                        if rate > 0.01 {
+                            self.ma3_tools.rate_beam_prev = rate;
+                        }
+                        p
+                    }
+                    _ => {
+                        let p = self.ma3_tools.rate_optics_prev.max(0.1);
+                        self.ma3_tools.rate_optics = rate;
+                        if rate > 0.01 {
+                            self.ma3_tools.rate_optics_prev = rate;
+                        }
+                        p
+                    }
+                };
+                let scale = rate / prev;
+                let rack_owned = rack.clone();
+                self.rt.spawn(async move {
+                    let mut insts = st.shared.read().await.fx_instances.clone().unwrap_or_default();
+                    let mut changed = false;
+                    for inst in &mut insts {
+                        if infer_wolfmix_rack(inst) == rack_owned.as_str() {
+                            if rate <= 0.01 {
+                                inst.enabled = false;
+                            } else {
+                                inst.enabled = true;
+                                let next_pct = (inst.speed_pct.unwrap_or(100.0) * scale as f64).clamp(5.0, 250.0);
+                                inst.speed_pct = Some(next_pct);
+                                inst.speed = (next_pct / 100.0 * 0.6).clamp(0.05, 4.0);
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mut patch = empty_patch();
+                        patch.fx_instances = Some(insts);
+                        st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                    }
+                });
+            }
+            WorkspaceAction::ToggleFreeze => {
+                if self.ma3_tools.freeze_active {
+                    self.ma3_tools.freeze_active = false;
+                    let bpm = self.ma3_tools.freeze_prev_bpm.clamp(40.0, 240.0);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.global_bpm = Some(bpm);
+                        patch.bpm_epoch_ms = Some(now_ms());
+                        st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                    });
+                    self.set_toast("Freeze OFF", MA_GREEN);
+                } else {
+                    self.ma3_tools.freeze_active = true;
+                    self.ma3_tools.freeze_prev_bpm = global_bpm;
+                    self.active_fade = None;
+                    self.set_toast("FREEZE activo", MA_CYAN);
+                }
+            }
+            WorkspaceAction::TriggerBump { id, label: _, dim, rgb, shutter } => {
+                self.active_fade = None;
+                let backup = self.rt.block_on(async {
+                    st.shared.read().await.live_values.clone().unwrap_or_default()
+                });
+                if self.ma3_tools.bump_backup_values.is_none() {
+                    self.ma3_tools.bump_backup_values = Some(backup);
+                }
+                self.ma3_tools.active_bump_id = Some(id);
+                let target_ids = if self.selected_fixture_ids.is_empty() {
+                    fixtures.iter().map(|f| f.id.clone()).collect()
+                } else {
+                    self.selected_fixture_ids.clone()
+                };
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for fid in target_ids {
+                        let e = lv.entry(fid).or_insert_with(FixtureValues::off);
+                        if let Some(d) = dim {
+                            e.dim = d;
+                        }
+                        if let Some((r, g, b, uv)) = rgb {
+                            e.r = r;
+                            e.g = g;
+                            e.b = b;
+                            e.uv = uv;
+                        }
+                        if let Some(sh) = shutter {
+                            e.shutter = sh;
+                        }
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    patch.blackout = Some(false);
+                    st.apply_state_patch(patch, Some("desktop-bump".to_string())).await;
+                });
+            }
+            WorkspaceAction::ReleaseBump => {
+                self.ma3_tools.active_bump_id = None;
+                if let Some(prev) = self.ma3_tools.bump_backup_values.take() {
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.live_values = Some(prev);
+                        st.apply_state_patch(patch, Some("desktop-bump".to_string())).await;
+                    });
+                }
+            }
+            WorkspaceAction::StopAllFx => {
+                self.handle_fx_action(FxAction::StopAll, fx_presets, fx_instances);
+            }
+            WorkspaceAction::CueActiveTransport(tr) => {
+                let cl_id = self.active_cuelist_id.clone();
+                self.rt.spawn(async move {
+                    trigger_cue_list_transport(&st, &cl_id, &tr, None).await;
+                });
+            }
+        }
+    }
+
+    fn execute_ma3_macro(&mut self, macro_id: &str) {
+        let Some(mac) = self
+            .ma3_tools
+            .data
+            .macros
+            .iter()
+            .find(|m| m.id == macro_id)
+            .cloned()
+        else {
+            return;
+        };
+        let st = Arc::clone(&self.state);
+        for step in mac.steps {
+            match step {
+                MacroStep::Blackout(b) => {
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.blackout = Some(b);
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::FullOn => {
+                    self.active_fade = None;
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut lv = s2.shared.read().await.live_values.clone().unwrap_or_default();
+                        let fxs = s2.shared.read().await.fixtures.clone().unwrap_or_default();
+                        for f in fxs {
+                            let e = lv.entry(f.id).or_insert_with(FixtureValues::off);
+                            e.dim = 255;
+                            e.r = 255;
+                            e.g = 246;
+                            e.b = 234;
+                        }
+                        let mut patch = empty_patch();
+                        patch.live_values = Some(lv);
+                        patch.blackout = Some(false);
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::Master(mv) => {
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.master_dimmer = Some(mv);
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::Bpm(bpm) => {
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.global_bpm = Some(bpm.clamp(40.0, 240.0));
+                        patch.bpm_epoch_ms = Some(now_ms());
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::FadeMs(ms) => {
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.fade_ms = Some(ms);
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::Swatch { r, g, b, uv } => {
+                    self.active_fade = None;
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut lv = s2.shared.read().await.live_values.clone().unwrap_or_default();
+                        let fxs = s2.shared.read().await.fixtures.clone().unwrap_or_default();
+                        for f in fxs {
+                            let e = lv.entry(f.id).or_insert_with(FixtureValues::off);
+                            e.r = r;
+                            e.g = g;
+                            e.b = b;
+                            e.uv = uv;
+                            if e.dim == 0 {
+                                e.dim = 220;
+                            }
+                        }
+                        let mut patch = empty_patch();
+                        patch.live_values = Some(lv);
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::StopAllFx => {
+                    let s2 = Arc::clone(&st);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.fx_instances = Some(Vec::new());
+                        s2.apply_state_patch(patch, Some("macro".to_string())).await;
+                    });
+                }
+                MacroStep::CueGo => {
+                    let s2 = Arc::clone(&st);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&s2, &cl_id, "go", None).await;
+                    });
+                }
+                MacroStep::CueBack => {
+                    let s2 = Arc::clone(&st);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&s2, &cl_id, "back", None).await;
+                    });
+                }
+                MacroStep::CueOffAll => {
+                    let s2 = Arc::clone(&st);
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&s2, &cl_id, "off", None).await;
+                    });
+                }
+                MacroStep::TriggerScene(sc_id) => {
+                    self.handle_scene_action(SceneViewAction::TriggerScene(sc_id));
+                }
+            }
+        }
+        self.set_toast(format!("Macro: {}", mac.name), MA_YELLOW);
+    }
+
+    fn execute_ma3_cli(
+        &mut self,
+        input: &str,
+        fixtures: &[crate::types::FixtureConfig],
+        scenes: &[ScenePreset],
+        fx_presets: &[FxPreset],
+        fx_instances: &[crate::types::FxInstance],
+    ) {
+        self.ma3_tools.log_cmd(format!("> {input}"), true);
+        let cmd = match parse_ma3_command(input) {
+            Ok(c) => c,
+            Err(err) => {
+                self.ma3_tools.log_cmd(err, false);
+                return;
+            }
+        };
+
+        let resolve_nums = |nums: Option<Vec<i32>>| -> Vec<String> {
+            match nums {
+                None => fixtures.iter().map(|f| f.id.clone()).collect(),
+                Some(v) => fixtures
+                    .iter()
+                    .filter(|f| v.contains(&f.number))
+                    .map(|f| f.id.clone())
+                    .collect(),
+            }
+        };
+
+        let st = Arc::clone(&self.state);
+        match cmd {
+            CliCommand::Help => {
+                self.ma3_tools.log_cmd(
+                    "Ej: 1 THRU 4 AT 80 · 1+3 CYAN · ALL FULL · GO · BACK · OFF FX · BO · BPM 128 · FADE 2 · GROUP 1 · MACRO 1 · SCENE 1 · PAGE 2",
+                    true,
+                );
+            }
+            CliCommand::SelectNumbers(nums) => {
+                let ids = resolve_nums(Some(nums));
+                self.ma3_tools.log_cmd(format!("Seleccionados {} focos", ids.len()), true);
+                self.selected_fixture_id = ids.first().cloned();
+                self.selected_fixture_ids = ids;
+            }
+            CliCommand::SelectAll => {
+                let ids = resolve_nums(None);
+                self.ma3_tools.log_cmd(format!("Todos seleccionados ({})", ids.len()), true);
+                self.selected_fixture_id = ids.first().cloned();
+                self.selected_fixture_ids = ids;
+            }
+            CliCommand::SetDimPct { target_nums, pct } => {
+                let ids = resolve_nums(target_nums);
+                let dim = ((pct as f32 / 100.0) * 255.0).round() as u8;
+                self.ma3_tools.log_cmd(format!("{} focos → Dim {pct}%", ids.len()), true);
+                self.active_fade = None;
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for id in ids {
+                        lv.entry(id).or_insert_with(FixtureValues::off).dim = dim;
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+            }
+            CliCommand::SetColor { target_nums, r, g, b, uv, label } => {
+                let ids = resolve_nums(target_nums);
+                self.ma3_tools.log_cmd(format!("{} focos → {label}", ids.len()), true);
+                self.active_fade = None;
+                self.rt.spawn(async move {
+                    let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                    for id in ids {
+                        let e = lv.entry(id).or_insert_with(FixtureValues::off);
+                        e.r = r;
+                        e.g = g;
+                        e.b = b;
+                        e.uv = uv;
+                        if e.dim == 0 {
+                            e.dim = 220;
+                        }
+                    }
+                    let mut patch = empty_patch();
+                    patch.live_values = Some(lv);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+            }
+            CliCommand::Blackout(b) => {
+                self.ma3_tools.log_cmd(if b { "Blackout ON" } else { "Blackout OFF" }, true);
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.blackout = Some(b);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+            }
+            CliCommand::ToggleBlackout => {
+                self.ma3_tools.log_cmd("Blackout alternado", true);
+                self.rt.spawn(async move {
+                    let cur = st.shared.read().await.blackout.unwrap_or(false);
+                    let mut patch = empty_patch();
+                    patch.blackout = Some(!cur);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+            }
+            CliCommand::FullOn => {
+                self.ma3_tools.log_cmd("Full On", true);
+                self.handle_fader_dock_action(FaderDockAction::FullOnAll);
+            }
+            CliCommand::ClearSelection => {
+                self.selected_fixture_id = None;
+                self.selected_fixture_ids.clear();
+                self.ma3_tools.log_cmd("Selección limpiada", true);
+            }
+            CliCommand::CueGo => {
+                let cl_id = self.active_cuelist_id.clone();
+                self.rt.spawn(async move {
+                    trigger_cue_list_transport(&st, &cl_id, "go", None).await;
+                });
+                self.ma3_tools.log_cmd("GO Cue", true);
+            }
+            CliCommand::CueBack => {
+                let cl_id = self.active_cuelist_id.clone();
+                self.rt.spawn(async move {
+                    trigger_cue_list_transport(&st, &cl_id, "back", None).await;
+                });
+                self.ma3_tools.log_cmd("BACK Cue", true);
+            }
+            CliCommand::CuePause => {
+                let cl_id = self.active_cuelist_id.clone();
+                self.rt.spawn(async move {
+                    trigger_cue_list_transport(&st, &cl_id, "pause", None).await;
+                });
+                self.ma3_tools.log_cmd("PAUSE Cue", true);
+            }
+            CliCommand::CueOffAll => {
+                let cl_id = self.active_cuelist_id.clone();
+                self.rt.spawn(async move {
+                    trigger_cue_list_transport(&st, &cl_id, "off", None).await;
+                });
+                self.ma3_tools.log_cmd("OFF CueList", true);
+            }
+            CliCommand::StopAllFx => {
+                self.handle_fx_action(FxAction::StopAll, fx_presets, fx_instances);
+                self.ma3_tools.log_cmd("Capas FX detenidas", true);
+            }
+            CliCommand::SetMaster(mv) => {
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.master_dimmer = Some(mv);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+                self.ma3_tools.log_cmd(format!("Master → {mv}%"), true);
+            }
+            CliCommand::SetBpm(bpm) => {
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.global_bpm = Some(bpm);
+                    patch.bpm_epoch_ms = Some(now_ms());
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+                self.ma3_tools.log_cmd(format!("BPM → {bpm:.0}"), true);
+            }
+            CliCommand::SetFadeMs(ms) => {
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.fade_ms = Some(ms);
+                    st.apply_state_patch(patch, Some("cli".to_string())).await;
+                });
+                self.ma3_tools.log_cmd(format!("Fade → {:.1}s", ms as f32 / 1000.0), true);
+            }
+            CliCommand::SelectGroupIndex(idx) => {
+                let mut all_groups: Vec<(String, Vec<String>)> = compute_auto_groups(fixtures)
+                    .into_iter()
+                    .map(|(_, n, ids)| (n, ids))
+                    .collect();
+                for g in &self.ma3_tools.data.groups {
+                    all_groups.push((g.name.clone(), g.fixture_ids.clone()));
+                }
+                if let Some((name, ids)) = all_groups.get(idx) {
+                    self.selected_fixture_id = ids.first().cloned();
+                    self.selected_fixture_ids = ids.clone();
+                    self.ma3_tools.log_cmd(format!("Grupo G{}: {name} ({} focos)", idx + 1, ids.len()), true);
+                } else {
+                    self.ma3_tools.log_cmd(format!("Grupo G{} no existe", idx + 1), false);
+                }
+            }
+            CliCommand::RunMacroIndex(idx) => {
+                if let Some(m) = self.ma3_tools.data.macros.get(idx).map(|x| x.id.clone()) {
+                    self.execute_ma3_macro(&m);
+                    self.ma3_tools.log_cmd(format!("Macro M{} ejecutada", idx + 1), true);
+                } else {
+                    self.ma3_tools.log_cmd(format!("Macro M{} no existe", idx + 1), false);
+                }
+            }
+            CliCommand::TriggerSceneIndex(idx) => {
+                if let Some(sc) = scenes.get(idx) {
+                    self.handle_scene_action(SceneViewAction::TriggerScene(sc.id.clone()));
+                    self.ma3_tools.log_cmd(format!("Escena {}: {}", idx + 1, sc.name), true);
+                } else {
+                    self.ma3_tools.log_cmd(format!("Escena {} no existe", idx + 1), false);
+                }
+            }
+            CliCommand::SwitchFaderPage(pg) => {
+                self.handle_fader_dock_action(FaderDockAction::SwitchPage(pg));
+                self.ma3_tools.log_cmd(format!("Página de faders P{}", pg + 1), true);
+            }
         }
     }
 
@@ -2091,6 +2717,47 @@ impl EscenaDmxApp {
                     patch.blackout = Some(!cur);
                     st.apply_state_patch(patch, Some("desktop".to_string())).await;
                 });
+            }
+            FaderDockAction::SwitchPage(next_pg) => {
+                let target_pg = next_pg.min(FADER_PAGE_COUNT - 1);
+                let old_pg = self.ma3_tools.data.active_fader_page.min(FADER_PAGE_COUNT - 1);
+                if target_pg == old_pg {
+                    return;
+                }
+                while self.ma3_tools.data.fader_pages.len() < FADER_PAGE_COUNT {
+                    self.ma3_tools.data.fader_pages.push(Vec::new());
+                }
+                let cur_faders = self.rt.block_on(async {
+                    st.shared.read().await.ma3_faders.clone().unwrap_or_default()
+                });
+                self.ma3_tools.data.fader_pages[old_pg] = cur_faders;
+                let mut next_faders = self.ma3_tools.data.fader_pages[target_pg].clone();
+                if next_faders.is_empty() {
+                    let now = now_ms();
+                    for i in 0..6i32 {
+                        next_faders.push(crate::types::Ma3FaderSlot {
+                            id: format!("p{}-fader-{i}-{now}", target_pg + 1),
+                            label: format!("P{} F{}", target_pg + 1, i + 1),
+                            slot_index: i,
+                            target_type: "none".to_string(),
+                            target_id: None,
+                            cue_id: None,
+                            level: 0,
+                            flash: false,
+                            mix_mode: "inherit".to_string(),
+                            active: false,
+                            activated_at: 0,
+                        });
+                    }
+                }
+                self.ma3_tools.data.active_fader_page = target_pg;
+                self.ma3_tools.dirty = true;
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.ma3_faders = Some(next_faders);
+                    st.apply_state_patch(patch, Some("desktop".to_string())).await;
+                });
+                self.set_toast(format!("Página Faders P{}", target_pg + 1), MA_CYAN);
             }
         }
     }
