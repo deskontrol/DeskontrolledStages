@@ -6,6 +6,7 @@ pub mod fx_view;
 pub mod ma3_extra_modules;
 pub mod ma3_tools;
 pub mod manual_view;
+pub mod midi_view;
 pub mod scenes_view;
 pub mod settings_view;
 pub mod stage_plot;

@@ -3,6 +3,8 @@ mod defaults;
 mod dmx;
 mod fx_engine;
 mod gdtf;
+mod midi_engine;
+mod midi_map;
 mod mixer;
 mod state;
 mod types;

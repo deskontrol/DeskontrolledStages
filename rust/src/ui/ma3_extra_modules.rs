@@ -772,12 +772,8 @@ pub fn render_group_editor_modal(
                                 }
                                 for f in fixtures {
                                     let mut checked = draft.fixture_ids.contains(&f.id);
-                                    let label = if let Some(ref z) = f.zone {
-                                        if !z.trim().is_empty() {
-                                            format!("#{} {} · {}", f.number, f.name, z)
-                                        } else {
-                                            format!("#{} {}", f.number, f.name)
-                                        }
+                                    let label = if !f.zone_label.trim().is_empty() {
+                                        format!("#{} {} · {}", f.number, f.name, f.zone_label.trim())
                                     } else {
                                         format!("#{} {}", f.number, f.name)
                                     };

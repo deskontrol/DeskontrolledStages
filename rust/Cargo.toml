@@ -15,6 +15,7 @@ eframe = "0.31"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 local-ip-address = "0.6"
+midir = "0.10"
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

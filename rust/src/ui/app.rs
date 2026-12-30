@@ -1,12 +1,18 @@
 use crate::dmx::{get_available_interfaces, is_valid_ipv4, is_valid_port, is_valid_universe, lerp_values_map, DMX_UNIVERSE_SIZE};
 use crate::fx_engine::{fx_instance_from_preset, infer_wolfmix_rack, FxClockOptions};
+use crate::midi_engine::MidiEngine;
+use crate::midi_map::{
+    apc40_mode_sysex, find_matching_control_indices, MidiAction, MidiButtonMode,
+    MidiStorePersisted,
+};
 use crate::mixer::trigger_cue_list_transport;
 use crate::state::{
     build_template_project, is_safe_project_id, slugify_project_id, write_text_atomic, AppState,
 };
 use crate::types::{
-    now_ms, FixtureValues, FxPreset, GdtfFixtureDefinition, GdtfShareItem, ParameterScope,
-    ProjectSummary, ScenePreset, SharedConsoleState, WorkspaceLayout,
+    now_ms, FixtureConfig, FixtureValues, FxInstance, FxPreset, GdtfFixtureDefinition,
+    GdtfShareItem, Ma3FaderSlot, ParameterScope, ProjectSummary, ScenePreset, SharedConsoleState,
+    WorkspaceLayout,
 };
 use crate::ui::brand::{draw_ds_inline_wordmark, draw_neon_brand_line, load_window_icon, BrandAssets};
 use crate::ui::cues_view::{show_cues_view, CuesAction};
@@ -17,6 +23,7 @@ use crate::ui::ma3_tools::{
     compute_auto_groups, parse_ma3_command, CliCommand, Ma3ToolsState, MacroStep, FADER_PAGE_COUNT,
 };
 use crate::ui::manual_view::{show_manual_view, ManualAction};
+use crate::ui::midi_view::{show_midi_view, MidiUiState, MidiViewAction};
 use crate::ui::scenes_view::{show_scenes_view, SceneFilter, SceneViewAction};
 use crate::ui::settings_view::{show_settings_view, SettingsAction, SettingsFormState};
 use crate::ui::stage_plot::{
@@ -45,6 +52,7 @@ enum ConsoleTab {
     Cues,
     Workspace,
     Settings,
+    Midi,
 }
 
 struct ActiveFade {
@@ -75,6 +83,9 @@ pub struct EscenaDmxApp {
     workspace_ui: WorkspaceUiState,
     fader_dock: FaderDockState,
     ma3_tools: Ma3ToolsState,
+    midi_store: MidiStorePersisted,
+    midi_engine: MidiEngine,
+    midi_ui: MidiUiState,
     new_cue_scene_id: String,
     settings_form: SettingsFormState,
     show_stage_dock: bool,
@@ -139,6 +150,25 @@ impl EscenaDmxApp {
         let tools_path = state.state_file_path().with_file_name("ma3-tools.json");
         let ma3_tools = Ma3ToolsState::load_from_path(&tools_path);
 
+        let midi_path = state.state_file_path().with_file_name("midi-mappings.json");
+        let midi_store = MidiStorePersisted::load_from_path(&midi_path);
+        let mut midi_engine = MidiEngine::new();
+        // Auto-connect saved or hinted MIDI ports (e.g. APC40 Mk1 / Mk2) without failing startup.
+        if let Some(ref saved_in) = midi_store.selected_in_port {
+            let _ = midi_engine.connect_input(saved_in);
+        } else if let Some(hint) = midi_store.active_machine().map(|m| m.port_hint.clone()) {
+            if let Some(p) = MidiEngine::find_port_by_hint(&midi_engine.in_ports, &hint) {
+                let _ = midi_engine.connect_input(&p);
+            }
+        }
+        if let Some(ref saved_out) = midi_store.selected_out_port {
+            let _ = midi_engine.connect_output(saved_out);
+        } else if let Some(hint) = midi_store.active_machine().map(|m| m.port_hint.clone()) {
+            if let Some(p) = MidiEngine::find_port_by_hint(&midi_engine.out_ports, &hint) {
+                let _ = midi_engine.connect_output(&p);
+            }
+        }
+
         Self {
             state,
             rt,
@@ -154,6 +184,9 @@ impl EscenaDmxApp {
             workspace_ui: WorkspaceUiState::default(),
             fader_dock: FaderDockState::default(),
             ma3_tools,
+            midi_store,
+            midi_engine,
+            midi_ui: MidiUiState::default(),
             new_cue_scene_id: String::new(),
             settings_form,
             show_stage_dock: true,
@@ -343,6 +376,8 @@ impl EscenaDmxApp {
                 self.tab = ConsoleTab::Workspace;
             } else if i.key_pressed(Key::F6) {
                 self.tab = ConsoleTab::Settings;
+            } else if i.key_pressed(Key::F7) {
+                self.tab = ConsoleTab::Midi;
             } else if i.key_pressed(Key::F11) {
                 toggle_fullscreen = true;
             } else if i.key_pressed(Key::Space) {
@@ -625,6 +660,16 @@ impl eframe::App for EscenaDmxApp {
         let tools_path = self.state.state_file_path().with_file_name("ma3-tools.json");
         self.ma3_tools.save_if_dirty(&tools_path);
 
+        // Poll incoming hardware MIDI events (globally active across all tabs)
+        self.process_incoming_midi(
+            &fixtures,
+            &scenes,
+            &fx_presets,
+            &fx_instances,
+            &ma3_faders,
+            blackout,
+        );
+
         // Request smooth repaint rate (60Hz while animating/fading, 30Hz for live FX scene previews, 4Hz when idle)
         let has_fx_scene_preview = matches!(self.tab, ConsoleTab::Scenes | ConsoleTab::Workspace)
             && scenes.iter().any(|s| {
@@ -635,7 +680,10 @@ impl eframe::App for EscenaDmxApp {
             });
         if has_playback || self.active_fade.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if has_fx_scene_preview || self.ma3_tools.needs_fast_repaint() {
+        } else if has_fx_scene_preview
+            || self.ma3_tools.needs_fast_repaint()
+            || (self.midi_store.enabled && self.midi_engine.is_input_connected())
+        {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.settings_form.share_busy {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -654,8 +702,8 @@ impl eframe::App for EscenaDmxApp {
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
                 let left_w = 248.0_f32;
-                let nav_w = 506.0_f32;
-                let right_min_w = 458.0_f32;
+                let nav_w = 574.0_f32;
+                let right_min_w = 446.0_f32;
                 let single_row = total_w >= left_w + nav_w + right_min_w + 24.0;
 
                 if single_row {
@@ -710,6 +758,7 @@ impl eframe::App for EscenaDmxApp {
                                     (ConsoleTab::Cues, "F4", "CUELISTS"),
                                     (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                     (ConsoleTab::Settings, "F6", "PATCH / NET"),
+                                    (ConsoleTab::Midi, "F7", "MIDI"),
                                 ];
                                 for (t, key_h, lbl) in nav_items {
                                     if keycap_nav(ui, key_h, lbl, self.tab == t).clicked() {
@@ -926,6 +975,7 @@ impl eframe::App for EscenaDmxApp {
                                 (ConsoleTab::Cues, "F4", "CUELISTS"),
                                 (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                 (ConsoleTab::Settings, "F6", "PATCH / NET"),
+                                (ConsoleTab::Midi, "F7", "MIDI"),
                             ];
                             for (t, key_h, lbl) in nav_items {
                                 if keycap_nav(ui, key_h, lbl, self.tab == t).clicked() {
@@ -1004,8 +1054,11 @@ impl eframe::App for EscenaDmxApp {
                 });
         }
 
-        // ── Optional Dockable Right Stage Plot Panel (hidden on Workspace so MA3 grid gets 100% width) ──
-        if self.tab != ConsoleTab::Workspace && self.show_stage_dock && !self.stage_popout_open {
+        // ── Optional Dockable Right Stage Plot Panel (hidden on Workspace & MIDI so they get 100% width) ──
+        if !matches!(self.tab, ConsoleTab::Workspace | ConsoleTab::Midi)
+            && self.show_stage_dock
+            && !self.stage_popout_open
+        {
             egui::SidePanel::right("stage_dock_panel")
                 .resizable(true)
                 .default_width(390.0)
@@ -1402,6 +1455,27 @@ impl eframe::App for EscenaDmxApp {
                         &project_name,
                     ) {
                         self.handle_settings_action(act);
+                    }
+                }
+                ConsoleTab::Midi => {
+                    let midi_actions = show_midi_view(
+                        ui,
+                        &mut self.midi_store,
+                        &self.midi_engine,
+                        &mut self.midi_ui,
+                        &scenes,
+                        &self.ma3_tools.data.groups,
+                    );
+                    for mact in midi_actions {
+                        self.handle_midi_view_action(
+                            mact,
+                            &fixtures,
+                            &scenes,
+                            &fx_presets,
+                            &fx_instances,
+                            &ma3_faders,
+                            blackout,
+                        );
                     }
                 }
             });
@@ -2659,6 +2733,552 @@ impl EscenaDmxApp {
             CliCommand::SwitchFaderPage(pg) => {
                 self.handle_fader_dock_action(FaderDockAction::SwitchPage(pg));
                 self.ma3_tools.log_cmd(format!("Página de faders P{}", pg + 1), true);
+            }
+        }
+    }
+
+    fn save_midi_store(&mut self) {
+        let path = self.state.state_file_path().with_file_name("midi-mappings.json");
+        if let Err(err) = self.midi_store.save_to_path(&path) {
+            self.set_toast(err, MA_RED);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_midi_view_action(
+        &mut self,
+        act: MidiViewAction,
+        fixtures: &[FixtureConfig],
+        scenes: &[ScenePreset],
+        fx_presets: &[FxPreset],
+        fx_instances: &[FxInstance],
+        ma3_faders: &[Ma3FaderSlot],
+        blackout: bool,
+    ) {
+        match act {
+            MidiViewAction::RefreshPorts => {
+                self.midi_engine.refresh_ports();
+                self.set_toast(
+                    format!(
+                        "Puertos MIDI actualizados ({} entrada / {} salida)",
+                        self.midi_engine.in_ports.len(),
+                        self.midi_engine.out_ports.len()
+                    ),
+                    MA_CYAN,
+                );
+            }
+            MidiViewAction::ConnectInput(port) => match self.midi_engine.connect_input(&port) {
+                Ok(()) => self.set_toast(format!("Entrada MIDI conectada: {port}"), MA_GREEN),
+                Err(e) => self.set_toast(e, MA_RED),
+            },
+            MidiViewAction::DisconnectInput => {
+                self.midi_engine.disconnect_input();
+                self.set_toast("Entrada MIDI desconectada", MA_MUTED);
+            }
+            MidiViewAction::ConnectOutput(port) => match self.midi_engine.connect_output(&port) {
+                Ok(()) => self.set_toast(format!("Salida MIDI conectada: {port}"), MA_GREEN),
+                Err(e) => self.set_toast(e, MA_RED),
+            },
+            MidiViewAction::DisconnectOutput => {
+                self.midi_engine.disconnect_output();
+                self.set_toast("Salida MIDI desconectada", MA_MUTED);
+            }
+            MidiViewAction::AutoConnectActiveMachine => {
+                self.midi_engine.refresh_ports();
+                let hint = self
+                    .midi_store
+                    .active_machine()
+                    .map(|m| m.port_hint.clone())
+                    .unwrap_or_default();
+                let mut found_any = false;
+                if let Some(p) = MidiEngine::find_port_by_hint(&self.midi_engine.in_ports, &hint) {
+                    if self.midi_engine.connect_input(&p).is_ok() {
+                        self.midi_store.selected_in_port = Some(p);
+                        found_any = true;
+                    }
+                }
+                if let Some(p) = MidiEngine::find_port_by_hint(&self.midi_engine.out_ports, &hint) {
+                    if self.midi_engine.connect_output(&p).is_ok() {
+                        self.midi_store.selected_out_port = Some(p);
+                        found_any = true;
+                    }
+                }
+                if found_any {
+                    self.save_midi_store();
+                    self.set_toast(format!("Auto-conectado a '{hint}'"), MA_GREEN);
+                } else {
+                    self.set_toast(
+                        format!("No se encontró puerto MIDI que coincida con '{hint}'"),
+                        MA_YELLOW,
+                    );
+                }
+            }
+            MidiViewAction::SendApc40Init(mode_byte) => {
+                let tpl = self
+                    .midi_store
+                    .active_machine()
+                    .and_then(|m| m.builtin_template.as_deref());
+                if let Some(sysex) = apc40_mode_sysex(tpl, mode_byte) {
+                    match self.midi_engine.send_bytes(&sysex) {
+                        Ok(()) => {
+                            self.set_toast("APC40 inicializado en modo control LED", MA_GREEN)
+                        }
+                        Err(e) => self.set_toast(e, MA_RED),
+                    }
+                }
+            }
+            MidiViewAction::SaveStore => {
+                self.save_midi_store();
+            }
+            MidiViewAction::SimulateControl {
+                action,
+                value,
+                is_note_off,
+                invert,
+            } => {
+                let v = if invert { 127u8.saturating_sub(value) } else { value };
+                self.execute_midi_action(
+                    &action,
+                    v,
+                    is_note_off,
+                    MidiButtonMode::Trigger,
+                    fixtures,
+                    scenes,
+                    fx_presets,
+                    fx_instances,
+                    ma3_faders,
+                    blackout,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_incoming_midi(
+        &mut self,
+        fixtures: &[FixtureConfig],
+        scenes: &[ScenePreset],
+        fx_presets: &[FxPreset],
+        fx_instances: &[FxInstance],
+        ma3_faders: &[Ma3FaderSlot],
+        mut blackout: bool,
+    ) {
+        let events = self.midi_engine.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let mut store_changed = false;
+
+        for ev in events {
+            self.midi_ui.last_event = Some((ev, now));
+
+            // 1. MIDI Learn captures the very next hardware press/move
+            if let Some(learn_id) = self.midi_ui.learn_control_id.clone() {
+                if ev.is_note_off {
+                    continue;
+                }
+                if let Some(m) = self.midi_store.active_machine_mut() {
+                    if let Some(ctrl) = m.controls.iter_mut().find(|c| c.id == learn_id) {
+                        ctrl.channel = ev.channel;
+                        ctrl.msg_kind = ev.msg_kind;
+                        ctrl.number = ev.number;
+                        self.midi_ui.live_values.insert(ctrl.id.clone(), ev.value);
+                        self.midi_ui.last_hit_ms.insert(ctrl.id.clone(), now);
+                        let lbl = ctrl.label.clone();
+                        self.set_toast(
+                            format!("MIDI Learn OK: {lbl} → {}", ev.format_short()),
+                            MA_GREEN,
+                        );
+                        store_changed = true;
+                    }
+                }
+                self.midi_ui.learn_control_id = None;
+                continue;
+            }
+
+            if !self.midi_store.enabled {
+                continue;
+            }
+
+            // 2. Match incoming event against active machine profile
+            let matched_controls = self
+                .midi_store
+                .active_machine()
+                .map(|m| {
+                    find_matching_control_indices(m, &ev)
+                        .into_iter()
+                        .map(|i| m.controls[i].clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            for ctrl in matched_controls {
+                let effective_val = if ctrl.invert {
+                    127u8.saturating_sub(ev.value)
+                } else {
+                    ev.value
+                };
+                self.midi_ui.live_values.insert(ctrl.id.clone(), effective_val);
+                self.midi_ui.last_hit_ms.insert(ctrl.id.clone(), now);
+
+                // Two-way workflow: moving/pressing a physical control selects it in the MIDI preview
+                if self.tab == ConsoleTab::Midi && self.midi_ui.auto_select_from_hardware {
+                    self.midi_ui.selected_control_id = Some(ctrl.id.clone());
+                }
+
+                if matches!(ctrl.action, MidiAction::BlackoutToggle) && !ev.is_note_off {
+                    blackout = !blackout;
+                    let bo_now = blackout;
+                    let st = Arc::clone(&self.state);
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.blackout = Some(bo_now);
+                        st.apply_state_patch(patch, Some("midi".to_string())).await;
+                    });
+                    if self.midi_store.send_led_feedback {
+                        let led_val = if bo_now { 3 } else { 1 };
+                        self.midi_engine
+                            .send_feedback(ctrl.channel, ctrl.msg_kind, ctrl.number, led_val);
+                    }
+                    continue;
+                }
+
+                self.execute_midi_action(
+                    &ctrl.action,
+                    effective_val,
+                    ev.is_note_off,
+                    ctrl.button_mode,
+                    fixtures,
+                    scenes,
+                    fx_presets,
+                    fx_instances,
+                    ma3_faders,
+                    blackout,
+                );
+
+                if self.midi_store.send_led_feedback && !ctrl.shape.is_continuous() {
+                    let led_val = if ev.is_note_off { 0 } else { 1 };
+                    self.midi_engine
+                        .send_feedback(ctrl.channel, ctrl.msg_kind, ctrl.number, led_val);
+                }
+            }
+        }
+
+        if store_changed {
+            self.save_midi_store();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_midi_action(
+        &mut self,
+        action: &MidiAction,
+        value: u8,
+        is_note_off: bool,
+        button_mode: MidiButtonMode,
+        fixtures: &[FixtureConfig],
+        scenes: &[ScenePreset],
+        fx_presets: &[FxPreset],
+        fx_instances: &[FxInstance],
+        ma3_faders: &[Ma3FaderSlot],
+        blackout: bool,
+    ) {
+        let st = Arc::clone(&self.state);
+        let norm = (value as f32 / 127.0).clamp(0.0, 1.0);
+        let is_trigger = !is_note_off;
+
+        match action {
+            MidiAction::None => {}
+            MidiAction::MasterDimmer => {
+                let pct = (norm * 100.0).round().clamp(0.0, 100.0) as u8;
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.master_dimmer = Some(pct);
+                    st.apply_state_patch(patch, Some("midi".to_string())).await;
+                });
+            }
+            MidiAction::BlackoutToggle => {
+                if is_trigger {
+                    let next = !blackout;
+                    self.rt.spawn(async move {
+                        let mut patch = empty_patch();
+                        patch.blackout = Some(next);
+                        st.apply_state_patch(patch, Some("midi".to_string())).await;
+                    });
+                }
+            }
+            MidiAction::FullOn => {
+                if is_trigger {
+                    self.active_fade = None;
+                    self.rt.spawn(async move {
+                        let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                        let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
+                        for f in fxs {
+                            lv.entry(f.id).or_insert_with(FixtureValues::off).dim = 255;
+                        }
+                        let mut patch = empty_patch();
+                        patch.blackout = Some(false);
+                        patch.master_dimmer = Some(100);
+                        patch.live_values = Some(lv);
+                        st.apply_state_patch(patch, Some("midi".to_string())).await;
+                    });
+                }
+            }
+            MidiAction::Bpm => {
+                let bpm = (40.0 + norm as f64 * 200.0).round().clamp(40.0, 240.0);
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.global_bpm = Some(bpm);
+                    patch.bpm_epoch_ms = Some(now_ms());
+                    st.apply_state_patch(patch, Some("midi".to_string())).await;
+                });
+            }
+            MidiAction::TapTempo => {
+                if is_trigger {
+                    self.trigger_tap_bpm();
+                }
+            }
+            MidiAction::FadeTime => {
+                let ms = (norm * 10_000.0).round() as u32;
+                self.rt.spawn(async move {
+                    let mut patch = empty_patch();
+                    patch.fade_ms = Some(ms);
+                    st.apply_state_patch(patch, Some("midi".to_string())).await;
+                });
+            }
+            MidiAction::CueGo => {
+                if is_trigger {
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "go", None).await;
+                    });
+                }
+            }
+            MidiAction::CueBack => {
+                if is_trigger {
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "back", None).await;
+                    });
+                }
+            }
+            MidiAction::CuePause => {
+                if is_trigger {
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "pause", None).await;
+                    });
+                }
+            }
+            MidiAction::CueOff => {
+                if is_trigger {
+                    let cl_id = self.active_cuelist_id.clone();
+                    self.rt.spawn(async move {
+                        trigger_cue_list_transport(&st, &cl_id, "off", None).await;
+                    });
+                }
+            }
+            MidiAction::StopAllFx => {
+                if is_trigger {
+                    self.handle_fx_action(FxAction::StopAll, fx_presets, fx_instances);
+                }
+            }
+            MidiAction::SceneIndex { index } => {
+                if is_trigger {
+                    if let Some(sc) = scenes.get(*index) {
+                        self.handle_scene_action(SceneViewAction::TriggerScene(sc.id.clone()));
+                    }
+                }
+            }
+            MidiAction::SceneId { scene_id } => {
+                if is_trigger && !scene_id.is_empty() {
+                    self.handle_scene_action(SceneViewAction::TriggerScene(scene_id.clone()));
+                }
+            }
+            MidiAction::GroupSelectIndex { index } => {
+                if is_trigger {
+                    let mut all: Vec<Vec<String>> = compute_auto_groups(fixtures)
+                        .into_iter()
+                        .map(|(_, _, ids)| ids)
+                        .collect();
+                    for g in &self.ma3_tools.data.groups {
+                        let valid = g
+                            .fixture_ids
+                            .iter()
+                            .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                            .cloned()
+                            .collect();
+                        all.push(valid);
+                    }
+                    if let Some(ids) = all.get(*index) {
+                        if !ids.is_empty() {
+                            self.selected_fixture_id = ids.first().cloned();
+                            self.selection_anchor_id = ids.first().cloned();
+                            self.selected_fixture_ids = ids.clone();
+                        }
+                    }
+                }
+            }
+            MidiAction::GroupDimmerIndex { index } => {
+                let mut all: Vec<(Vec<String>, u8)> = compute_auto_groups(fixtures)
+                    .into_iter()
+                    .map(|(_, _, ids)| (ids, 100u8))
+                    .collect();
+                for g in &self.ma3_tools.data.groups {
+                    let valid = g
+                        .fixture_ids
+                        .iter()
+                        .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                        .cloned()
+                        .collect();
+                    all.push((valid, g.master_pct.min(100)));
+                }
+                if let Some((ids, master_pct)) = all.get(*index) {
+                    if !ids.is_empty() {
+                        let dim = (norm * (*master_pct as f32 / 100.0) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let ids_owned = ids.clone();
+                        self.rt.spawn(async move {
+                            let mut lv =
+                                st.shared.read().await.live_values.clone().unwrap_or_default();
+                            for fid in ids_owned {
+                                lv.entry(fid).or_insert_with(FixtureValues::off).dim = dim;
+                            }
+                            let mut patch = empty_patch();
+                            patch.live_values = Some(lv);
+                            st.apply_state_patch(patch, Some("midi".to_string())).await;
+                        });
+                    }
+                }
+            }
+            MidiAction::GroupIdSelect { group_id } => {
+                if is_trigger {
+                    if let Some(g) = self.ma3_tools.data.groups.iter().find(|g| g.id == *group_id) {
+                        let valid: Vec<String> = g
+                            .fixture_ids
+                            .iter()
+                            .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                            .cloned()
+                            .collect();
+                        if !valid.is_empty() {
+                            self.selected_fixture_id = valid.first().cloned();
+                            self.selection_anchor_id = valid.first().cloned();
+                            self.selected_fixture_ids = valid;
+                        }
+                    }
+                }
+            }
+            MidiAction::FaderLevel { slot } => {
+                if let Some(fd) = ma3_faders.get(*slot) {
+                    let level = (norm * 100.0).round().clamp(0.0, 100.0) as u8;
+                    self.handle_fader_dock_action(FaderDockAction::FaderLive {
+                        fader_id: fd.id.clone(),
+                        level,
+                        flash: fd.flash,
+                    });
+                }
+            }
+            MidiAction::FaderFlash { slot } => {
+                if let Some(fd) = ma3_faders.get(*slot) {
+                    let flash = match button_mode {
+                        MidiButtonMode::Momentary => !is_note_off,
+                        MidiButtonMode::Toggle => {
+                            if is_note_off {
+                                return;
+                            }
+                            !fd.flash
+                        }
+                        MidiButtonMode::Trigger => !is_note_off,
+                    };
+                    self.handle_fader_dock_action(FaderDockAction::FaderLive {
+                        fader_id: fd.id.clone(),
+                        level: fd.level,
+                        flash,
+                    });
+                }
+            }
+            MidiAction::FaderPage { page } => {
+                if is_trigger {
+                    self.handle_fader_dock_action(FaderDockAction::SwitchPage(
+                        (*page).min(FADER_PAGE_COUNT.saturating_sub(1)),
+                    ));
+                }
+            }
+            MidiAction::MacroIndex { index } => {
+                if is_trigger {
+                    if let Some(mid) = self.ma3_tools.data.macros.get(*index).map(|m| m.id.clone())
+                    {
+                        self.execute_ma3_macro(&mid);
+                    }
+                }
+            }
+            MidiAction::ColorSwatch { index } => {
+                if is_trigger {
+                    let swatches: [(u8, u8, u8, u8); 8] = [
+                        (255, 246, 234, 0),
+                        (255, 196, 120, 0),
+                        (255, 152, 36, 0),
+                        (105, 185, 255, 20),
+                        (28, 112, 255, 55),
+                        (98, 56, 220, 180),
+                        (255, 48, 196, 25),
+                        (255, 38, 52, 0),
+                    ];
+                    let (r, g, b, uv) = swatches[(*index).min(7)];
+                    self.active_fade = None;
+                    self.rt.spawn(async move {
+                        let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
+                        let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
+                        for f in fxs {
+                            let e = lv.entry(f.id).or_insert_with(FixtureValues::off);
+                            e.r = r;
+                            e.g = g;
+                            e.b = b;
+                            e.uv = uv;
+                            if e.dim == 0 {
+                                e.dim = 220;
+                            }
+                        }
+                        let mut patch = empty_patch();
+                        patch.live_values = Some(lv);
+                        st.apply_state_patch(patch, Some("midi".to_string())).await;
+                    });
+                }
+            }
+            MidiAction::FxLevel { rack } => {
+                let lvl = (norm * 100.0).round().clamp(0.0, 100.0) as f64;
+                let rack_owned = rack.clone();
+                self.rt.spawn(async move {
+                    let mut list = st.shared.read().await.fx_instances.clone().unwrap_or_default();
+                    let mut changed = false;
+                    for inst in &mut list {
+                        if infer_wolfmix_rack(inst) == rack_owned {
+                            inst.level = Some(lvl);
+                            inst.enabled = lvl > 0.0;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mut patch = empty_patch();
+                        patch.fx_instances = Some(list);
+                        st.apply_state_patch(patch, Some("midi".to_string())).await;
+                    }
+                });
+            }
+            MidiAction::SwitchTab { tab } => {
+                if is_trigger {
+                    self.tab = match *tab {
+                        0 => ConsoleTab::Scenes,
+                        1 => ConsoleTab::Manual,
+                        2 => ConsoleTab::Fx,
+                        3 => ConsoleTab::Cues,
+                        4 => ConsoleTab::Workspace,
+                        5 => ConsoleTab::Settings,
+                        _ => ConsoleTab::Midi,
+                    };
+                }
             }
         }
     }
