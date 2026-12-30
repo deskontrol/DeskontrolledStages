@@ -73,7 +73,6 @@ pub struct WorkspaceCtx<'a> {
     pub scene_faders: &'a HashMap<String, (u8, bool, i64)>,
     pub active_scene_id: Option<&'a str>,
     pub selected_fixture_id: &'a mut Option<String>,
-    pub selected_fx_id: &'a mut Option<String>,
     pub fx_rack_tab: &'a mut String,
     pub stage_edit_mode: bool,
     pub stage_drag: &'a mut StageDragState,

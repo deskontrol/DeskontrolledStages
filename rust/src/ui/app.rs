@@ -1254,7 +1254,6 @@ impl eframe::App for EscenaDmxApp {
                         scene_faders: &scene_faders,
                         active_scene_id: shared.active_scene_id.as_deref(),
                         selected_fixture_id: &mut self.selected_fixture_id,
-                        selected_fx_id: &mut self.selected_fx_id,
                         fx_rack_tab: &mut self.fx_rack_tab,
                         stage_edit_mode: self.stage_edit_mode,
                         stage_drag: &mut self.stage_drag,
