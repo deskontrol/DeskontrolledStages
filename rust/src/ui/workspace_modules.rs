@@ -3,6 +3,7 @@ use crate::fx_engine::{
     compute_fx_cycle_position, infer_wolfmix_rack, sample_wolfmix_beam_envelope,
     sample_wolfmix_color_rgb, sample_wolfmix_move_point, FxClockOptions,
 };
+use crate::midi_map::{MidiAction, WorkspaceMidiLearn};
 use crate::types::{
     infer_scene_kind, infer_scene_scope, now_ms, CueList, FixtureConfig, FixtureValues, FxInstance,
     FxPreset, GdtfFixtureDefinition, Ma3FaderSlot, ScenePreset,
@@ -88,6 +89,14 @@ pub enum WorkspaceAction {
     ReleaseBump,
     StopAllFx,
     CueActiveTransport(String),
+    ToggleMidiLearn,
+    CancelMidiLearn,
+    ArmMidiLearn {
+        action: MidiAction,
+        label: String,
+    },
+    UnbindMidiAction(MidiAction),
+    OpenMidiTab,
 }
 
 pub struct WorkspaceCtx<'a> {
@@ -120,6 +129,83 @@ pub struct WorkspaceCtx<'a> {
     pub audio_beats: u64,
     pub audio_last: i64,
     pub default_palette: &'a [String],
+    pub midi_learn: WorkspaceMidiLearn,
+}
+
+/// Paints subtle cyan highlight (or thick pulsing yellow armed border) and bound MIDI badge
+/// over any Workspace or Fader Wing control while MIDI Learn is active.
+pub fn paint_midi_learn_overlay(
+    p: &egui::Painter,
+    rect: Rect,
+    ml: &WorkspaceMidiLearn,
+    action: &MidiAction,
+) {
+    if !ml.active {
+        return;
+    }
+    let armed = ml.is_armed(action);
+    let badge = ml.badge_for(action);
+    let (stroke_col, stroke_w, fill_alpha) = if armed {
+        (MA_YELLOW, 2.0_f32, 46u8)
+    } else if badge.is_some() {
+        (Color32::from_rgb(0x22, 0xD3, 0xEE), 1.3_f32, 20u8)
+    } else {
+        (Color32::from_rgba_unmultiplied(MA_CYAN.r(), MA_CYAN.g(), MA_CYAN.b(), 155), 1.0_f32, 12u8)
+    };
+    p.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(stroke_col.r(), stroke_col.g(), stroke_col.b(), fill_alpha),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(stroke_w, stroke_col),
+        StrokeKind::Inside,
+    );
+    if let Some(code) = badge {
+        let bw = (code.len() as f32 * 5.8 + 6.0).max(20.0).min(rect.width() - 2.0);
+        let bh = 11.5_f32.min(rect.height() - 2.0);
+        if bw >= 16.0 && bh >= 9.0 {
+            let br = Rect::from_min_size(
+                Pos2::new(rect.right() - bw - 1.5, rect.top() + 1.5),
+                Vec2::new(bw, bh),
+            );
+            p.rect(
+                br,
+                CornerRadius::same(3),
+                Color32::from_rgb(0x0B, 0x12, 0x1D),
+                Stroke::new(1.0_f32, if armed { MA_YELLOW } else { MA_CYAN }),
+                StrokeKind::Inside,
+            );
+            p.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                code,
+                FontId::monospace(7.5),
+                if armed { MA_YELLOW } else { MA_CYAN },
+            );
+        }
+    } else if armed && rect.width() >= 26.0 && rect.height() >= 14.0 {
+        let br = Rect::from_min_size(
+            Pos2::new(rect.right() - 28.0, rect.top() + 1.5),
+            Vec2::new(26.5, 11.5),
+        );
+        p.rect(
+            br,
+            CornerRadius::same(3),
+            Color32::from_rgb(0x2B, 0x22, 0x0B),
+            Stroke::new(1.0_f32, MA_YELLOW),
+            StrokeKind::Inside,
+        );
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            "LRN",
+            FontId::monospace(7.5),
+            MA_YELLOW,
+        );
+    }
 }
 
 const SWATCHES: [(&str, Color32, u8); 8] = [
@@ -425,13 +511,23 @@ pub fn render_compact_module(
                             .fill(*color)
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)))
                             .min_size(Vec2::new(cell_w, cell_h));
-                        if ui.add(btn).clicked() {
-                            action = Some(WorkspaceAction::ApplySwatchAll {
-                                r: color.r(),
-                                g: color.g(),
-                                b: color.b(),
-                                uv: *uv,
-                            });
+                        let resp = ui.add(btn);
+                        let m_act = MidiAction::ColorSwatch { index: i };
+                        paint_midi_learn_overlay(ui.painter(), resp.rect, &ctx.midi_learn, &m_act);
+                        if resp.clicked() {
+                            if ctx.midi_learn.active {
+                                action = Some(WorkspaceAction::ArmMidiLearn {
+                                    action: m_act,
+                                    label: format!("Color {label}"),
+                                });
+                            } else {
+                                action = Some(WorkspaceAction::ApplySwatchAll {
+                                    r: color.r(),
+                                    g: color.g(),
+                                    b: color.b(),
+                                    uv: *uv,
+                                });
+                            }
                         }
                         if (i + 1) % cols == 0 {
                             ui.end_row();
@@ -511,14 +607,28 @@ fn render_master_module(
             FontId::proportional(9.5),
             if ctx.blackout { Color32::WHITE } else { MA_TEXT },
         );
-        if bo_resp.on_hover_text("Espacio: alternar Blackout").clicked() {
-            *action = Some(WorkspaceAction::ToggleBlackout);
+        let bo_mact = MidiAction::BlackoutToggle;
+        paint_midi_learn_overlay(bp, bo_rect, &ctx.midi_learn, &bo_mact);
+        let bo_resp = bo_resp.on_hover_text(if ctx.midi_learn.active {
+            "Clic para asignar MIDI a Blackout"
+        } else {
+            "Espacio: alternar Blackout"
+        });
+        if bo_resp.clicked() {
+            if ctx.midi_learn.active {
+                *action = Some(WorkspaceAction::ArmMidiLearn {
+                    action: bo_mact,
+                    label: "Blackout".to_string(),
+                });
+            } else {
+                *action = Some(WorkspaceAction::ToggleBlackout);
+            }
         }
 
         // Vertical Master Dimmer fader (center)
         let mut m = ctx.master_dimmer as f32;
         let m_txt = format!("{}%", ctx.master_dimmer);
-        if ma3_vslider(
+        let m_resp = ma3_vslider(
             ui,
             &mut m,
             0.0..=100.0,
@@ -528,9 +638,17 @@ fn render_master_module(
             "MASTER",
             &m_txt,
             100.0,
-        )
-        .changed()
-        {
+        );
+        let mst_mact = MidiAction::MasterDimmer;
+        paint_midi_learn_overlay(ui.painter(), m_resp.rect, &ctx.midi_learn, &mst_mact);
+        if ctx.midi_learn.active {
+            if m_resp.clicked() || m_resp.drag_started() {
+                *action = Some(WorkspaceAction::ArmMidiLearn {
+                    action: mst_mact,
+                    label: "Master Dimmer".to_string(),
+                });
+            }
+        } else if m_resp.changed() {
             *action = Some(WorkspaceAction::SetMasterDimmer(m.round() as u8));
         }
 
@@ -544,11 +662,21 @@ fn render_master_module(
             .fill(Color32::from_rgb(0x2B, 0x25, 0x16))
             .stroke(Stroke::new(1.0_f32, MA_YELLOW))
             .min_size(Vec2::new(right_w, 28.0));
-            if ui.add(full_btn).clicked() {
-                *action = Some(WorkspaceAction::FullOnAll);
+            let full_resp = ui.add(full_btn);
+            let full_mact = MidiAction::FullOn;
+            paint_midi_learn_overlay(ui.painter(), full_resp.rect, &ctx.midi_learn, &full_mact);
+            if full_resp.clicked() {
+                if ctx.midi_learn.active {
+                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                        action: full_mact,
+                        label: "Full On".to_string(),
+                    });
+                } else {
+                    *action = Some(WorkspaceAction::FullOnAll);
+                }
             }
 
-            egui::Frame::new()
+            let fade_frame = egui::Frame::new()
                 .fill(MA_VOID)
                 .stroke(Stroke::new(1.0_f32, MA_BORDER))
                 .corner_radius(CornerRadius::same(6))
@@ -567,14 +695,44 @@ fn render_master_module(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let bw = ((right_w - 16.0) * 0.5).max(20.0);
                             if ui.add_sized([bw, 22.0], egui::Button::new("−")).clicked() {
-                                *action = Some(WorkspaceAction::SetFadeMs(ctx.fade_ms.saturating_sub(250)));
+                                if ctx.midi_learn.active {
+                                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                                        action: MidiAction::FadeTime,
+                                        label: "Tiempo Fade".to_string(),
+                                    });
+                                } else {
+                                    *action = Some(WorkspaceAction::SetFadeMs(ctx.fade_ms.saturating_sub(250)));
+                                }
                             }
                             if ui.add_sized([bw, 22.0], egui::Button::new("+")).clicked() {
-                                *action = Some(WorkspaceAction::SetFadeMs((ctx.fade_ms + 250).min(8000)));
+                                if ctx.midi_learn.active {
+                                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                                        action: MidiAction::FadeTime,
+                                        label: "Tiempo Fade".to_string(),
+                                    });
+                                } else {
+                                    *action = Some(WorkspaceAction::SetFadeMs((ctx.fade_ms + 250).min(8000)));
+                                }
                             }
                         });
                     });
                 });
+            let fade_mact = MidiAction::FadeTime;
+            if ctx.midi_learn.active {
+                let fade_rect = fade_frame.response.rect;
+                paint_midi_learn_overlay(ui.painter(), fade_rect, &ctx.midi_learn, &fade_mact);
+                let fade_resp = ui.interact(
+                    fade_rect,
+                    ui.id().with("ws_fade_midi_learn"),
+                    Sense::click(),
+                );
+                if fade_resp.clicked() {
+                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                        action: fade_mact,
+                        label: "Tiempo Fade".to_string(),
+                    });
+                }
+            }
         });
     });
 }
@@ -956,12 +1114,22 @@ fn render_cue_table_module(
             .fill(Color32::from_rgb(0x13, 0x57, 0x53))
             .stroke(Stroke::new(1.3_f32, Color32::from_rgb(0x2D, 0xD4, 0xBF)))
             .min_size(Vec2::new(side_w, go_h));
-            if ui.add(go_btn).clicked() {
-                *action = Some(WorkspaceAction::CueTransport {
-                    cue_list_id: cl.id.clone(),
-                    action: "go".to_string(),
-                    index: None,
-                });
+            let go_resp = ui.add(go_btn);
+            let go_mact = MidiAction::CueGo;
+            paint_midi_learn_overlay(ui.painter(), go_resp.rect, &ctx.midi_learn, &go_mact);
+            if go_resp.clicked() {
+                if ctx.midi_learn.active {
+                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                        action: go_mact,
+                        label: "Cue GO".to_string(),
+                    });
+                } else {
+                    *action = Some(WorkspaceAction::CueTransport {
+                        cue_list_id: cl.id.clone(),
+                        action: "go".to_string(),
+                        index: None,
+                    });
+                }
             }
 
             let back_btn = egui::Button::new(
@@ -973,36 +1141,65 @@ fn render_cue_table_module(
             .fill(MA_KEY)
             .stroke(Stroke::new(1.0_f32, MA_BORDER_STRONG))
             .min_size(Vec2::new(side_w, back_h));
-            if ui.add(back_btn).clicked() {
-                *action = Some(WorkspaceAction::CueTransport {
-                    cue_list_id: cl.id.clone(),
-                    action: "back".to_string(),
-                    index: None,
-                });
+            let back_resp = ui.add(back_btn);
+            let back_mact = MidiAction::CueBack;
+            paint_midi_learn_overlay(ui.painter(), back_resp.rect, &ctx.midi_learn, &back_mact);
+            if back_resp.clicked() {
+                if ctx.midi_learn.active {
+                    *action = Some(WorkspaceAction::ArmMidiLearn {
+                        action: back_mact,
+                        label: "Cue BACK".to_string(),
+                    });
+                } else {
+                    *action = Some(WorkspaceAction::CueTransport {
+                        cue_list_id: cl.id.clone(),
+                        action: "back".to_string(),
+                        index: None,
+                    });
+                }
             }
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mw = (side_w - 4.0) * 0.5;
-                if ui.add_sized([mw, 20.0], egui::Button::new("||")).on_hover_text("Pausar").clicked() {
-                    *action = Some(WorkspaceAction::CueTransport {
-                        cue_list_id: cl.id.clone(),
-                        action: "pause".to_string(),
-                        index: None,
-                    });
+                let pause_resp = ui
+                    .add_sized([mw, 20.0], egui::Button::new("||"))
+                    .on_hover_text("Pausar");
+                let pause_mact = MidiAction::CuePause;
+                paint_midi_learn_overlay(ui.painter(), pause_resp.rect, &ctx.midi_learn, &pause_mact);
+                if pause_resp.clicked() {
+                    if ctx.midi_learn.active {
+                        *action = Some(WorkspaceAction::ArmMidiLearn {
+                            action: pause_mact,
+                            label: "Cue PAUSE".to_string(),
+                        });
+                    } else {
+                        *action = Some(WorkspaceAction::CueTransport {
+                            cue_list_id: cl.id.clone(),
+                            action: "pause".to_string(),
+                            index: None,
+                        });
+                    }
                 }
-                if ui
-                    .add_sized(
-                        [mw, 20.0],
-                        egui::Button::new(egui::RichText::new("OFF").size(8.5).color(Color32::WHITE)).fill(MA_RED),
-                    )
-                    .clicked()
-                {
-                    *action = Some(WorkspaceAction::CueTransport {
-                        cue_list_id: cl.id.clone(),
-                        action: "off".to_string(),
-                        index: None,
-                    });
+                let off_resp = ui.add_sized(
+                    [mw, 20.0],
+                    egui::Button::new(egui::RichText::new("OFF").size(8.5).color(Color32::WHITE)).fill(MA_RED),
+                );
+                let off_mact = MidiAction::CueOff;
+                paint_midi_learn_overlay(ui.painter(), off_resp.rect, &ctx.midi_learn, &off_mact);
+                if off_resp.clicked() {
+                    if ctx.midi_learn.active {
+                        *action = Some(WorkspaceAction::ArmMidiLearn {
+                            action: off_mact,
+                            label: "Cue OFF".to_string(),
+                        });
+                    } else {
+                        *action = Some(WorkspaceAction::CueTransport {
+                            cue_list_id: cl.id.clone(),
+                            action: "off".to_string(),
+                            index: None,
+                        });
+                    }
                 }
             });
         });
@@ -1207,10 +1404,23 @@ fn render_scenes_tiles_module(
                             if is_hot { glow_col } else { Color32::from_rgb(0x47, 0x55, 0x69) },
                         );
 
-                        let resp = resp.on_hover_text(format!("{}\n{}", sc.name, sc.subtitle));
+                        let sc_mact = MidiAction::SceneId { scene_id: sc.id.clone() };
+                        paint_midi_learn_overlay(p, rect, &ctx.midi_learn, &sc_mact);
+                        let resp = resp.on_hover_text(if ctx.midi_learn.active {
+                            format!("{}\nClic para asignar MIDI", sc.name)
+                        } else {
+                            format!("{}\n{}", sc.name, sc.subtitle)
+                        });
                         if resp.clicked() {
-                            *action = Some(WorkspaceAction::Scene(SceneViewAction::TriggerScene(sc.id.clone())));
-                        } else if resp.secondary_clicked() {
+                            if ctx.midi_learn.active {
+                                *action = Some(WorkspaceAction::ArmMidiLearn {
+                                    action: sc_mact,
+                                    label: format!("Escena: {}", sc.name),
+                                });
+                            } else {
+                                *action = Some(WorkspaceAction::Scene(SceneViewAction::TriggerScene(sc.id.clone())));
+                            }
+                        } else if resp.secondary_clicked() && !ctx.midi_learn.active {
                             *action = Some(WorkspaceAction::Scene(SceneViewAction::SceneFaderLive {
                                 scene_id: sc.id.clone(),
                                 level: if lvl > 0 { 0 } else { 100 },

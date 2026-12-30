@@ -12,7 +12,8 @@ use crate::ui::theme::{
     MA_KEY_HOVER, MA_MUTED, MA_PINK, MA_PURPLE, MA_RED, MA_TEXT, MA_VOID, MA_YELLOW,
 };
 use crate::ui::widgets::{ma3_vslider, rotary_knob, tiny_badge};
-use crate::ui::workspace_modules::{WorkspaceAction, WorkspaceCtx};
+use crate::midi_map::MidiAction;
+use crate::ui::workspace_modules::{paint_midi_learn_overlay, WorkspaceAction, WorkspaceCtx};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Vec2,
@@ -517,26 +518,45 @@ pub fn render_groups_module(
                                 item.ids.len()
                             )
                         };
-                        let resp = resp.on_hover_text(hint);
+                        let grp_mact = if item.is_custom {
+                            MidiAction::GroupIdSelect {
+                                group_id: item.id.clone(),
+                            }
+                        } else {
+                            MidiAction::GroupSelectIndex { index: idx }
+                        };
+                        paint_midi_learn_overlay(p, rect, &ctx.midi_learn, &grp_mact);
+                        let resp = resp.on_hover_text(if ctx.midi_learn.active {
+                            format!("{}\nClic para asignar MIDI", item.name)
+                        } else {
+                            hint
+                        });
                         if resp.clicked() {
-                            ctx.ma3_tools.pending_delete_group_id = None;
-                            if item.is_custom {
-                                ctx.ma3_tools.active_custom_group_id = Some(item.id.clone());
+                            if ctx.midi_learn.active {
+                                *action = Some(WorkspaceAction::ArmMidiLearn {
+                                    action: grp_mact,
+                                    label: format!("Grupo: {}", item.name),
+                                });
                             } else {
-                                ctx.ma3_tools.active_custom_group_id = None;
-                            }
-                            if shift_held {
-                                let mut next = ctx.selected_fixture_ids.clone();
-                                for id in &item.ids {
-                                    if !next.contains(id) {
-                                        next.push(id.clone());
-                                    }
+                                ctx.ma3_tools.pending_delete_group_id = None;
+                                if item.is_custom {
+                                    ctx.ma3_tools.active_custom_group_id = Some(item.id.clone());
+                                } else {
+                                    ctx.ma3_tools.active_custom_group_id = None;
                                 }
-                                *action = Some(WorkspaceAction::SelectFixtures(next));
-                            } else {
-                                *action = Some(WorkspaceAction::SelectFixtures(item.ids.clone()));
+                                if shift_held {
+                                    let mut next = ctx.selected_fixture_ids.clone();
+                                    for id in &item.ids {
+                                        if !next.contains(id) {
+                                            next.push(id.clone());
+                                        }
+                                    }
+                                    *action = Some(WorkspaceAction::SelectFixtures(next));
+                                } else {
+                                    *action = Some(WorkspaceAction::SelectFixtures(item.ids.clone()));
+                                }
                             }
-                        } else if resp.secondary_clicked() {
+                        } else if resp.secondary_clicked() && !ctx.midi_learn.active {
                             if item.is_custom {
                                 edit_group_id = Some(item.id.clone());
                             } else {
@@ -1895,10 +1915,23 @@ pub fn render_macros_module(
                             FontId::proportional(9.8),
                             Color32::WHITE,
                         );
-                        let resp = resp.on_hover_text(format!("{}\nClic: ejecutar · Clic der.: borrar", m.name));
+                        let mac_mact = MidiAction::MacroIndex { index: i };
+                        paint_midi_learn_overlay(p, r, &ctx.midi_learn, &mac_mact);
+                        let resp = resp.on_hover_text(if ctx.midi_learn.active {
+                            format!("{}\nClic para asignar MIDI", m.name)
+                        } else {
+                            format!("{}\nClic: ejecutar · Clic der.: borrar", m.name)
+                        });
                         if resp.clicked() {
-                            *action = Some(WorkspaceAction::RunMacro(m.id.clone()));
-                        } else if resp.secondary_clicked() {
+                            if ctx.midi_learn.active {
+                                *action = Some(WorkspaceAction::ArmMidiLearn {
+                                    action: mac_mact,
+                                    label: format!("Macro: {}", m.name),
+                                });
+                            } else {
+                                *action = Some(WorkspaceAction::RunMacro(m.id.clone()));
+                            }
+                        } else if resp.secondary_clicked() && !ctx.midi_learn.active {
                             del_id = Some(m.id.clone());
                         }
                         if (i + 1) % cols == 0 {

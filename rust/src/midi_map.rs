@@ -423,6 +423,161 @@ impl MidiStorePersisted {
             n += 1;
         }
     }
+
+    /// Reassigns an existing hardware control matching `ev` on the active machine
+    /// (preserving its preview geometry & LED color), or creates a new control if unseen.
+    /// Returns `Some((control_id, created_new))`.
+    pub fn bind_incoming_to_action(
+        &mut self,
+        ev: &IncomingMidiMsg,
+        action: MidiAction,
+        label: &str,
+    ) -> Option<(String, bool)> {
+        let m = self.active_machine_mut()?;
+        let button_mode = if matches!(action, MidiAction::BlackoutToggle | MidiAction::CuePause) {
+            MidiButtonMode::Toggle
+        } else if matches!(action, MidiAction::FaderFlash { .. }) {
+            MidiButtonMode::Momentary
+        } else {
+            MidiButtonMode::Trigger
+        };
+
+        if let Some(ctrl) = m.controls.iter_mut().find(|c| {
+            c.channel == ev.channel
+                && c.msg_kind == ev.msg_kind
+                && (ev.msg_kind == MidiMsgKind::PitchBend || c.number == ev.number)
+        }) {
+            ctrl.action = action;
+            if !ctrl.shape.is_continuous() {
+                ctrl.button_mode = button_mode;
+            }
+            return Some((ctrl.id.clone(), false));
+        }
+
+        let idx = m.controls.len();
+        let col = (idx % 12) as f32;
+        let row = ((idx / 12) % 4) as f32;
+        let is_cont = matches!(ev.msg_kind, MidiMsgKind::Cc | MidiMsgKind::PitchBend);
+        let id = format!(
+            "ws-learn-{}-{}-{}-{}",
+            ev.channel,
+            ev.msg_kind.short().to_lowercase(),
+            ev.number,
+            now_ms()
+        );
+        let new_ctrl = MidiControlBinding {
+            id: id.clone(),
+            label: if label.trim().is_empty() {
+                action.display_name()
+            } else {
+                label.trim().to_string()
+            },
+            shape: if is_cont {
+                MidiControlShape::Fader
+            } else {
+                MidiControlShape::Pad
+            },
+            x: (0.04 + col * 0.075).clamp(0.02, 0.90),
+            y: (0.08 + row * 0.21).clamp(0.04, 0.80),
+            w: 0.06,
+            h: if is_cont { 0.17 } else { 0.10 },
+            channel: ev.channel,
+            msg_kind: ev.msg_kind,
+            number: ev.number,
+            action,
+            button_mode,
+            invert: false,
+            led_color_hex: if is_cont {
+                "#FACC15".to_string()
+            } else {
+                "#00E5FF".to_string()
+            },
+            group_section: "Workspace Learn".to_string(),
+        };
+        m.controls.push(new_ctrl);
+        Some((id, true))
+    }
+
+    /// Clears `action` from any control bound to it in the active machine.
+    pub fn unbind_action(&mut self, action: &MidiAction) -> usize {
+        let Some(m) = self.active_machine_mut() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for ctrl in &mut m.controls {
+            if &ctrl.action == action {
+                ctrl.action = MidiAction::None;
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+/// Snapshot of active Workspace MIDI Learn state passed cleanly into UI views.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceMidiLearn {
+    pub active: bool,
+    pub armed: Option<(MidiAction, String)>,
+    pub bound_badges: Vec<(MidiAction, String)>,
+    pub machine_name: String,
+    pub connected: bool,
+}
+
+impl WorkspaceMidiLearn {
+    pub fn from_store(
+        store: &MidiStorePersisted,
+        active: bool,
+        armed: Option<(MidiAction, String)>,
+        connected: bool,
+    ) -> Self {
+        let (machine_name, bound_badges) = if let Some(m) = store.active_machine() {
+            let badges = m
+                .controls
+                .iter()
+                .filter(|c| c.action.is_assigned())
+                .map(|c| (c.action.clone(), Self::short_code(c)))
+                .collect();
+            (m.name.clone(), badges)
+        } else {
+            ("Sin máquina MIDI".to_string(), Vec::new())
+        };
+        Self {
+            active,
+            armed,
+            bound_badges,
+            machine_name,
+            connected,
+        }
+    }
+
+    pub fn short_code(c: &MidiControlBinding) -> String {
+        match c.msg_kind {
+            MidiMsgKind::PitchBend => "PB".to_string(),
+            _ => format!("{}{}", c.msg_kind.short(), c.number),
+        }
+    }
+
+    pub fn badge_for(&self, action: &MidiAction) -> Option<&str> {
+        self.bound_badges
+            .iter()
+            .find(|(a, _)| a == action)
+            .map(|(_, code)| code.as_str())
+    }
+
+    pub fn is_armed(&self, action: &MidiAction) -> bool {
+        self.armed
+            .as_ref()
+            .map(|(a, _)| a == action)
+            .unwrap_or(false)
+    }
+
+    pub fn armed_is_bound(&self) -> bool {
+        self.armed
+            .as_ref()
+            .and_then(|(a, _)| self.badge_for(a))
+            .is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1312,5 +1467,39 @@ mod tests {
         let idxs = find_matching_control_indices(&mk2, &msg);
         assert_eq!(idxs.len(), 1);
         assert_eq!(mk2.controls[idxs[0]].action, MidiAction::MasterDimmer);
+    }
+
+    #[test]
+    fn workspace_midi_learn_binds_reassigns_and_unbinds() {
+        let mut store = MidiStorePersisted::default();
+        let existing_ev = parse_raw_midi(&[0xB0, 0x0E, 64]).unwrap();
+        let (orig_x, orig_y) = {
+            let m = store.active_machine().unwrap();
+            let c = m.controls.iter().find(|c| c.number == 0x0E && c.msg_kind == MidiMsgKind::Cc).unwrap();
+            (c.x, c.y)
+        };
+
+        let (_, created) = store
+            .bind_incoming_to_action(&existing_ev, MidiAction::FadeTime, "Fade")
+            .unwrap();
+        assert!(!created);
+
+        let snap = WorkspaceMidiLearn::from_store(&store, true, Some((MidiAction::FadeTime, "Fade".into())), true);
+        assert_eq!(snap.badge_for(&MidiAction::FadeTime), Some("CC14"));
+        assert!(snap.is_armed(&MidiAction::FadeTime));
+        assert!(snap.armed_is_bound());
+        {
+            let m = store.active_machine().unwrap();
+            let c = m.controls.iter().find(|c| c.number == 0x0E && c.msg_kind == MidiMsgKind::Cc).unwrap();
+            assert_eq!(c.x, orig_x);
+            assert_eq!(c.y, orig_y);
+        }
+
+        let new_ev = parse_raw_midi(&[0xB5, 0x77, 100]).unwrap();
+        let (_, created_new) = store
+            .bind_incoming_to_action(&new_ev, MidiAction::Bpm, "BPM")
+            .unwrap();
+        assert!(created_new);
+        assert_eq!(store.unbind_action(&MidiAction::FadeTime), 1);
     }
 }

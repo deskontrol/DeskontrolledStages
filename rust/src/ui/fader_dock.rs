@@ -1,8 +1,10 @@
+use crate::midi_map::{MidiAction, WorkspaceMidiLearn};
 use crate::types::{CueList, FxPreset, Ma3FaderSlot, ScenePreset};
 use crate::ui::theme::{
     MA_BORDER, MA_BORDER_STRONG, MA_CYAN, MA_DIM, MA_GREEN, MA_KEY, MA_KEY_HOVER, MA_MUTED,
     MA_RED, MA_TEXT, MA_VOID, MA_YELLOW,
 };
+use crate::ui::workspace_modules::paint_midi_learn_overlay;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, Vec2,
@@ -51,6 +53,10 @@ pub enum FaderDockAction {
     FullOnAll,
     ToggleBlackout,
     SwitchPage(usize),
+    ArmMidiLearn {
+        action: MidiAction,
+        label: String,
+    },
 }
 
 /// Hardware ladder-style vertical fader matching the bottom fader wing in the reference console.
@@ -312,6 +318,7 @@ pub fn show_ws_fader_dock(
     master_dimmer: u8,
     blackout: bool,
     active_page: usize,
+    midi_learn: &WorkspaceMidiLearn,
 ) -> Option<FaderDockAction> {
     let mut action: Option<FaderDockAction> = None;
 
@@ -327,9 +334,9 @@ pub fn show_ws_fader_dock(
         )
         .show(ctx, |ui| {
             if dock_state.minimized {
-                render_minimized_bar(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, &mut action);
+                render_minimized_bar(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, midi_learn, &mut action);
             } else {
-                render_expanded_wing(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, &mut action);
+                render_expanded_wing(ui, dock_state, faders, global_bpm, master_dimmer, blackout, active_page, midi_learn, &mut action);
             }
         });
 
@@ -505,6 +512,7 @@ pub fn show_ws_fader_dock(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_minimized_bar(
     ui: &mut egui::Ui,
     dock_state: &mut FaderDockState,
@@ -513,6 +521,7 @@ fn render_minimized_bar(
     master_dimmer: u8,
     blackout: bool,
     active_page: usize,
+    midi_learn: &WorkspaceMidiLearn,
     action: &mut Option<FaderDockAction>,
 ) {
     let active_count = faders.iter().filter(|f| f.active || f.flash).count();
@@ -526,12 +535,19 @@ fn render_minimized_bar(
         );
         for pg in 0..4usize {
             let sel = pg == active_page;
-            if mini_key(ui, &format!("P{}", pg + 1), Vec2::new(22.0, 18.0), sel, MA_CYAN)
-                .on_hover_text(format!("Página de faders {}", pg + 1))
-                .clicked()
-                && !sel
-            {
-                *action = Some(FaderDockAction::SwitchPage(pg));
+            let resp = mini_key(ui, &format!("P{}", pg + 1), Vec2::new(22.0, 18.0), sel, MA_CYAN)
+                .on_hover_text(format!("Página de faders {}", pg + 1));
+            let m_act = MidiAction::FaderPage { page: pg };
+            paint_midi_learn_overlay(ui.painter(), resp.rect, midi_learn, &m_act);
+            if resp.clicked() {
+                if midi_learn.active {
+                    *action = Some(FaderDockAction::ArmMidiLearn {
+                        action: m_act,
+                        label: format!("Página Faders P{}", pg + 1),
+                    });
+                } else if !sel {
+                    *action = Some(FaderDockAction::SwitchPage(pg));
+                }
             }
         }
         ui.label(
@@ -545,10 +561,17 @@ fn render_minimized_bar(
         // Compact Speed control
         ui.label(egui::RichText::new("Speed").size(10.0).strong().color(MA_CYAN));
         let mut bpm = global_bpm as f32;
-        if ui
-            .add_sized([74.0, 16.0], egui::Slider::new(&mut bpm, 40.0..=240.0).show_value(false))
-            .changed()
-        {
+        let bpm_resp = ui.add_sized([74.0, 16.0], egui::Slider::new(&mut bpm, 40.0..=240.0).show_value(false));
+        let bpm_mact = MidiAction::Bpm;
+        paint_midi_learn_overlay(ui.painter(), bpm_resp.rect, midi_learn, &bpm_mact);
+        if midi_learn.active {
+            if bpm_resp.clicked() || bpm_resp.drag_started() {
+                *action = Some(FaderDockAction::ArmMidiLearn {
+                    action: bpm_mact,
+                    label: "BPM Global".to_string(),
+                });
+            }
+        } else if bpm_resp.changed() {
             *action = Some(FaderDockAction::SetGlobalBpm(bpm.round() as f64));
         }
         ui.label(
@@ -557,8 +580,18 @@ fn render_minimized_bar(
                 .monospace()
                 .color(MA_CYAN),
         );
-        if mini_key(ui, "TAP", Vec2::new(32.0, 19.0), false, MA_CYAN).clicked() {
-            *action = Some(FaderDockAction::TapBpm);
+        let tap_resp = mini_key(ui, "TAP", Vec2::new(32.0, 19.0), false, MA_CYAN);
+        let tap_mact = MidiAction::TapTempo;
+        paint_midi_learn_overlay(ui.painter(), tap_resp.rect, midi_learn, &tap_mact);
+        if tap_resp.clicked() {
+            if midi_learn.active {
+                *action = Some(FaderDockAction::ArmMidiLearn {
+                    action: tap_mact,
+                    label: "Tap Tempo".to_string(),
+                });
+            } else {
+                *action = Some(FaderDockAction::TapBpm);
+            }
         }
 
         ui.separator();
@@ -566,10 +599,17 @@ fn render_minimized_bar(
         // Compact Master control
         ui.label(egui::RichText::new("Master").size(10.0).strong().color(MA_YELLOW));
         let mut m = master_dimmer as f32;
-        if ui
-            .add_sized([82.0, 16.0], egui::Slider::new(&mut m, 0.0..=100.0).show_value(false))
-            .changed()
-        {
+        let mst_resp = ui.add_sized([82.0, 16.0], egui::Slider::new(&mut m, 0.0..=100.0).show_value(false));
+        let mst_mact = MidiAction::MasterDimmer;
+        paint_midi_learn_overlay(ui.painter(), mst_resp.rect, midi_learn, &mst_mact);
+        if midi_learn.active {
+            if mst_resp.clicked() || mst_resp.drag_started() {
+                *action = Some(FaderDockAction::ArmMidiLearn {
+                    action: mst_mact,
+                    label: "Master Dimmer".to_string(),
+                });
+            }
+        } else if mst_resp.changed() {
             *action = Some(FaderDockAction::SetMasterDimmer(m.round() as u8));
         }
         ui.label(
@@ -578,11 +618,31 @@ fn render_minimized_bar(
                 .monospace()
                 .color(MA_YELLOW),
         );
-        if mini_key(ui, "FL", Vec2::new(26.0, 19.0), false, MA_YELLOW).clicked() {
-            *action = Some(FaderDockAction::FullOnAll);
+        let fl_resp = mini_key(ui, "FL", Vec2::new(26.0, 19.0), false, MA_YELLOW);
+        let fl_mact = MidiAction::FullOn;
+        paint_midi_learn_overlay(ui.painter(), fl_resp.rect, midi_learn, &fl_mact);
+        if fl_resp.clicked() {
+            if midi_learn.active {
+                *action = Some(FaderDockAction::ArmMidiLearn {
+                    action: fl_mact,
+                    label: "Full On".to_string(),
+                });
+            } else {
+                *action = Some(FaderDockAction::FullOnAll);
+            }
         }
-        if mini_key(ui, "BO", Vec2::new(26.0, 19.0), blackout, MA_RED).clicked() {
-            *action = Some(FaderDockAction::ToggleBlackout);
+        let bo_resp = mini_key(ui, "BO", Vec2::new(26.0, 19.0), blackout, MA_RED);
+        let bo_mact = MidiAction::BlackoutToggle;
+        paint_midi_learn_overlay(ui.painter(), bo_resp.rect, midi_learn, &bo_mact);
+        if bo_resp.clicked() {
+            if midi_learn.active {
+                *action = Some(FaderDockAction::ArmMidiLearn {
+                    action: bo_mact,
+                    label: "Blackout".to_string(),
+                });
+            } else {
+                *action = Some(FaderDockAction::ToggleBlackout);
+            }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -626,6 +686,7 @@ fn render_minimized_bar(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_expanded_wing(
     ui: &mut egui::Ui,
     dock_state: &mut FaderDockState,
@@ -634,6 +695,7 @@ fn render_expanded_wing(
     master_dimmer: u8,
     blackout: bool,
     active_page: usize,
+    midi_learn: &WorkspaceMidiLearn,
     action: &mut Option<FaderDockAction>,
 ) {
     let total_w = ui.available_width();
@@ -721,10 +783,18 @@ fn render_expanded_wing(
                                                 false,
                                                 0.0,
                                             );
+                                            let flvl_mact = MidiAction::FaderLevel { slot: idx };
+                                            paint_midi_learn_overlay(ui.painter(), fresp.rect, midi_learn, &flvl_mact);
                                             let new_lvl = lvl.round() as u8;
                                             let mut next_lvl = new_lvl;
                                             let mut next_flash = fd.flash;
-                                            let mut changed = fresp.changed();
+                                            let mut changed = !midi_learn.active && fresp.changed();
+                                            if midi_learn.active && (fresp.clicked() || fresp.drag_started()) {
+                                                *action = Some(FaderDockAction::ArmMidiLearn {
+                                                    action: flvl_mact,
+                                                    label: format!("Fader {} ({})", idx + 1, fd.label),
+                                                });
+                                            }
 
                                             // Bottom row: [>] [FL] [■]
                                             ui.horizontal(|ui| {
@@ -733,24 +803,35 @@ fn render_expanded_wing(
                                                 if mini_key(ui, "▶", Vec2::new(bw, 17.0), fd.level > 0, MA_GREEN)
                                                     .on_hover_text("Alternar 0% / 100%")
                                                     .clicked()
+                                                    && !midi_learn.active
                                                 {
                                                     next_lvl = if fd.level > 0 { 0 } else { 100 };
                                                     changed = true;
                                                 }
-                                                let (held, _) = mini_flash_key(
+                                                let (held, fl_btn_resp) = mini_flash_key(
                                                     ui,
                                                     "FL",
                                                     Vec2::new(bw, 17.0),
                                                     MA_YELLOW,
                                                     fd.flash,
                                                 );
-                                                if held != fd.flash {
+                                                let fflash_mact = MidiAction::FaderFlash { slot: idx };
+                                                paint_midi_learn_overlay(ui.painter(), fl_btn_resp.rect, midi_learn, &fflash_mact);
+                                                if midi_learn.active {
+                                                    if fl_btn_resp.clicked() {
+                                                        *action = Some(FaderDockAction::ArmMidiLearn {
+                                                            action: fflash_mact,
+                                                            label: format!("Flash Fader {}", idx + 1),
+                                                        });
+                                                    }
+                                                } else if held != fd.flash {
                                                     next_flash = held;
                                                     changed = true;
                                                 }
                                                 if mini_key(ui, "■", Vec2::new(bw, 17.0), false, MA_RED)
                                                     .on_hover_text("Bajar a 0%")
                                                     .clicked()
+                                                    && !midi_learn.active
                                                 {
                                                     next_lvl = 0;
                                                     next_flash = false;
@@ -758,7 +839,7 @@ fn render_expanded_wing(
                                                 }
                                             });
 
-                                            if changed {
+                                            if changed && action.is_none() {
                                                 *action = Some(FaderDockAction::FaderLive {
                                                     fader_id: fd.id.clone(),
                                                     level: next_lvl,
@@ -778,12 +859,19 @@ fn render_expanded_wing(
             ui.spacing_mut().item_spacing.y = 2.0;
             for pg in 0..4usize {
                 let sel = pg == active_page;
-                if mini_key(ui, &format!("P{}", pg + 1), Vec2::new(30.0, 16.0), sel, MA_CYAN)
-                    .on_hover_text(format!("Página de faders {}", pg + 1))
-                    .clicked()
-                    && !sel
-                {
-                    *action = Some(FaderDockAction::SwitchPage(pg));
+                let pg_resp = mini_key(ui, &format!("P{}", pg + 1), Vec2::new(30.0, 16.0), sel, MA_CYAN)
+                    .on_hover_text(format!("Página de faders {}", pg + 1));
+                let pg_mact = MidiAction::FaderPage { page: pg };
+                paint_midi_learn_overlay(ui.painter(), pg_resp.rect, midi_learn, &pg_mact);
+                if pg_resp.clicked() {
+                    if midi_learn.active {
+                        *action = Some(FaderDockAction::ArmMidiLearn {
+                            action: pg_mact,
+                            label: format!("Página Faders P{}", pg + 1),
+                        });
+                    } else if !sel {
+                        *action = Some(FaderDockAction::SwitchPage(pg));
+                    }
                 }
             }
             ui.add_space(4.0);
@@ -832,17 +920,38 @@ fn render_expanded_wing(
                         });
                     });
                     let mut bpm = global_bpm as f32;
-                    if ladder_vslider(ui, &mut bpm, 40.0..=240.0, 50.0, track_h, MA_CYAN, true, 120.0).changed() {
+                    let bpm_resp = ladder_vslider(ui, &mut bpm, 40.0..=240.0, 50.0, track_h, MA_CYAN, true, 120.0);
+                    let bpm_mact = MidiAction::Bpm;
+                    paint_midi_learn_overlay(ui.painter(), bpm_resp.rect, midi_learn, &bpm_mact);
+                    if midi_learn.active {
+                        if bpm_resp.clicked() || bpm_resp.drag_started() {
+                            *action = Some(FaderDockAction::ArmMidiLearn {
+                                action: bpm_mact,
+                                label: "BPM Global".to_string(),
+                            });
+                        }
+                    } else if bpm_resp.changed() {
                         *action = Some(FaderDockAction::SetGlobalBpm(bpm.round() as f64));
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if mini_key(ui, "TAP", Vec2::new(26.0, 17.0), false, MA_CYAN).clicked() {
-                            *action = Some(FaderDockAction::TapBpm);
+                        let tap_resp = mini_key(ui, "TAP", Vec2::new(26.0, 17.0), false, MA_CYAN);
+                        let tap_mact = MidiAction::TapTempo;
+                        paint_midi_learn_overlay(ui.painter(), tap_resp.rect, midi_learn, &tap_mact);
+                        if tap_resp.clicked() {
+                            if midi_learn.active {
+                                *action = Some(FaderDockAction::ArmMidiLearn {
+                                    action: tap_mact,
+                                    label: "Tap Tempo".to_string(),
+                                });
+                            } else {
+                                *action = Some(FaderDockAction::TapBpm);
+                            }
                         }
                         if mini_key(ui, "120", Vec2::new(24.0, 17.0), (global_bpm - 120.0).abs() < 0.5, MA_CYAN)
                             .on_hover_text("Fijar 120 BPM")
                             .clicked()
+                            && !midi_learn.active
                         {
                             *action = Some(FaderDockAction::SetGlobalBpm(120.0));
                         }
@@ -880,22 +989,48 @@ fn render_expanded_wing(
                         });
                     });
                     let mut m = master_dimmer as f32;
-                    if ladder_vslider(ui, &mut m, 0.0..=100.0, 50.0, track_h, MA_YELLOW, true, 100.0).changed() {
+                    let mst_resp = ladder_vslider(ui, &mut m, 0.0..=100.0, 50.0, track_h, MA_YELLOW, true, 100.0);
+                    let mst_mact = MidiAction::MasterDimmer;
+                    paint_midi_learn_overlay(ui.painter(), mst_resp.rect, midi_learn, &mst_mact);
+                    if midi_learn.active {
+                        if mst_resp.clicked() || mst_resp.drag_started() {
+                            *action = Some(FaderDockAction::ArmMidiLearn {
+                                action: mst_mact,
+                                label: "Master Dimmer".to_string(),
+                            });
+                        }
+                    } else if mst_resp.changed() {
                         *action = Some(FaderDockAction::SetMasterDimmer(m.round() as u8));
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if mini_key(ui, "FL", Vec2::new(25.0, 17.0), false, MA_YELLOW)
-                            .on_hover_text("Full On todos los focos")
-                            .clicked()
-                        {
-                            *action = Some(FaderDockAction::FullOnAll);
+                        let fl_resp = mini_key(ui, "FL", Vec2::new(25.0, 17.0), false, MA_YELLOW)
+                            .on_hover_text("Full On todos los focos");
+                        let fl_mact = MidiAction::FullOn;
+                        paint_midi_learn_overlay(ui.painter(), fl_resp.rect, midi_learn, &fl_mact);
+                        if fl_resp.clicked() {
+                            if midi_learn.active {
+                                *action = Some(FaderDockAction::ArmMidiLearn {
+                                    action: fl_mact,
+                                    label: "Full On".to_string(),
+                                });
+                            } else {
+                                *action = Some(FaderDockAction::FullOnAll);
+                            }
                         }
-                        if mini_key(ui, "BO", Vec2::new(25.0, 17.0), blackout, MA_RED)
-                            .on_hover_text("Blackout (Espacio)")
-                            .clicked()
-                        {
-                            *action = Some(FaderDockAction::ToggleBlackout);
+                        let bo_resp = mini_key(ui, "BO", Vec2::new(25.0, 17.0), blackout, MA_RED)
+                            .on_hover_text("Blackout (Espacio)");
+                        let bo_mact = MidiAction::BlackoutToggle;
+                        paint_midi_learn_overlay(ui.painter(), bo_resp.rect, midi_learn, &bo_mact);
+                        if bo_resp.clicked() {
+                            if midi_learn.active {
+                                *action = Some(FaderDockAction::ArmMidiLearn {
+                                    action: bo_mact,
+                                    label: "Blackout".to_string(),
+                                });
+                            } else {
+                                *action = Some(FaderDockAction::ToggleBlackout);
+                            }
                         }
                     });
                 });

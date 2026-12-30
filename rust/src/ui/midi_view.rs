@@ -38,6 +38,8 @@ pub enum MidiViewAction {
 pub struct MidiUiState {
     pub selected_control_id: Option<String>,
     pub learn_control_id: Option<String>,
+    pub workspace_learn_mode: bool,
+    pub learn_action_target: Option<(MidiAction, String)>,
     pub auto_select_from_hardware: bool,
     pub test_mode: bool,
     pub layout_edit_mode: bool,
@@ -56,6 +58,8 @@ impl Default for MidiUiState {
         Self {
             selected_control_id: None,
             learn_control_id: None,
+            workspace_learn_mode: false,
+            learn_action_target: None,
             auto_select_from_hardware: true,
             test_mode: false,
             layout_edit_mode: false,

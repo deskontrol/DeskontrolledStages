@@ -256,6 +256,38 @@ pub fn show_workspace_view(
                     }
                 }
 
+                let ml_on = ctx.midi_learn.active;
+                let ml_btn = egui::Button::new(
+                    egui::RichText::new(if ml_on { "● MIDI LEARN" } else { "MIDI LEARN" })
+                        .size(10.0)
+                        .strong()
+                        .color(if ml_on { Color32::BLACK } else { MA_CYAN }),
+                )
+                .fill(if ml_on {
+                    MA_CYAN
+                } else {
+                    Color32::from_rgb(0x16, 0x24, 0x30)
+                })
+                .stroke(Stroke::new(
+                    if ml_on { 1.4_f32 } else { 1.0_f32 },
+                    MA_CYAN,
+                ))
+                .min_size(Vec2::new(98.0, 22.0));
+                if ui
+                    .add(ml_btn)
+                    .on_hover_text("Activar/salir de MIDI Learn directo en Workspace y Fader Wing")
+                    .clicked()
+                {
+                    if !ml_on && ws_ui.edit_mode {
+                        ws_ui.edit_mode = false;
+                        ws_ui.picker_open = false;
+                        ws_ui.pending_slot = None;
+                        ws_ui.selected_widget_id = None;
+                        ws_ui.drag = None;
+                    }
+                    action = Some(WorkspaceAction::ToggleMidiLearn);
+                }
+
                 if ui
                     .add(
                         egui::Button::new(
@@ -372,6 +404,111 @@ pub fn show_workspace_view(
                 });
             });
         });
+
+    if ctx.midi_learn.active {
+        ui.add_space(4.0);
+        let armed = ctx.midi_learn.armed.clone();
+        let is_bound = ctx.midi_learn.armed_is_bound();
+        egui::Frame::new()
+            .fill(Color32::from_rgb(0x10, 0x20, 0x2B))
+            .stroke(Stroke::new(
+                1.2_f32,
+                if armed.is_some() { MA_YELLOW } else { MA_CYAN },
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let dot_col = if ctx.midi_learn.connected {
+                        Color32::from_rgb(0x22, 0xC5, 0x5E)
+                    } else {
+                        MA_YELLOW
+                    };
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 4.0, dot_col);
+                    ui.label(
+                        egui::RichText::new(format!("MIDI LEARN · {}", ctx.midi_learn.machine_name))
+                            .size(10.0)
+                            .strong()
+                            .color(MA_CYAN),
+                    );
+                    if let Some((ref act_target, ref lbl)) = armed {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Esperando MIDI para «{lbl}» — mueve un fader o pulsa un pad físico (Esc cancela)"
+                            ))
+                            .size(10.0)
+                            .strong()
+                            .color(MA_YELLOW),
+                        );
+                        if is_bound
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Quitar MIDI").size(9.5).color(MA_RED),
+                                    )
+                                    .min_size(Vec2::new(72.0, 20.0)),
+                                )
+                                .clicked()
+                        {
+                            action = Some(WorkspaceAction::UnbindMidiAction(act_target.clone()));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Cancelar").size(9.5))
+                                    .min_size(Vec2::new(62.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(WorkspaceAction::CancelMidiLearn);
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "Haz clic en cualquier control resaltado (Faders, Flash, Master, BO, FL, Speed, Escenas, Cues, Colores, Grupos, Macros)",
+                            )
+                            .size(9.8)
+                            .color(MA_TEXT),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Salir").size(9.5).color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x2D, 0x1A, 0x1E))
+                                .stroke(Stroke::new(1.0_f32, MA_RED))
+                                .min_size(Vec2::new(48.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(WorkspaceAction::ToggleMidiLearn);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Abrir F7 MIDI").size(9.5).color(MA_CYAN),
+                                )
+                                .min_size(Vec2::new(82.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(WorkspaceAction::OpenMidiTab);
+                        }
+                        if !ctx.midi_learn.connected {
+                            ui.label(
+                                egui::RichText::new("Sin entrada conectada")
+                                    .size(9.5)
+                                    .color(MA_YELLOW),
+                            );
+                        }
+                    });
+                });
+            });
+    }
 
     ui.add_space(5.0);
 

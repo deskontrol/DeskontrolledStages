@@ -3,7 +3,7 @@ use crate::fx_engine::{fx_instance_from_preset, infer_wolfmix_rack, FxClockOptio
 use crate::midi_engine::MidiEngine;
 use crate::midi_map::{
     apc40_mode_sysex, find_matching_control_indices, MidiAction, MidiButtonMode,
-    MidiStorePersisted,
+    MidiStorePersisted, WorkspaceMidiLearn,
 };
 use crate::mixer::trigger_cue_list_transport;
 use crate::state::{
@@ -386,6 +386,12 @@ impl EscenaDmxApp {
                 go_cue = true;
             } else if i.key_pressed(Key::B) {
                 back_cue = true;
+            } else if i.key_pressed(Key::Escape) {
+                if self.midi_ui.learn_action_target.is_some() {
+                    self.midi_ui.learn_action_target = None;
+                } else if self.midi_ui.workspace_learn_mode {
+                    self.midi_ui.workspace_learn_mode = false;
+                }
             } else if i.key_pressed(Key::T) {
                 tap = true;
             }
@@ -682,6 +688,7 @@ impl eframe::App for EscenaDmxApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if has_fx_scene_preview
             || self.ma3_tools.needs_fast_repaint()
+            || self.midi_ui.workspace_learn_mode
             || (self.midi_store.enabled && self.midi_engine.is_input_connected())
         {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -995,6 +1002,12 @@ impl eframe::App for EscenaDmxApp {
         draw_neon_brand_line(&hp, hrect.left(), hrect.right(), hrect.bottom() - 2.0, 2.0);
 
         // ── Bottom Bar: Full-width Docked MA3 Fader Wing on Workspace tab, Status Strip elsewhere ──
+        let ws_midi_learn = WorkspaceMidiLearn::from_store(
+            &self.midi_store,
+            self.midi_ui.workspace_learn_mode,
+            self.midi_ui.learn_action_target.clone(),
+            self.midi_engine.is_input_connected(),
+        );
         if self.tab == ConsoleTab::Workspace {
             if let Some(dock_act) = show_ws_fader_dock(
                 ctx,
@@ -1007,6 +1020,7 @@ impl eframe::App for EscenaDmxApp {
                 master_dimmer,
                 blackout,
                 self.ma3_tools.data.active_fader_page,
+                &ws_midi_learn,
             ) {
                 self.handle_fader_dock_action(dock_act);
             }
@@ -1436,6 +1450,7 @@ impl eframe::App for EscenaDmxApp {
                         audio_beats,
                         audio_last,
                         default_palette: &default_palette,
+                        midi_learn: ws_midi_learn.clone(),
                     };
                     if let Some(act) = show_workspace_view(ui, &mut self.workspace_ui, &mut wctx) {
                         self.handle_workspace_action(act, &fixtures, &scenes, &fx_presets, &fx_instances, global_bpm);
@@ -2398,6 +2413,55 @@ impl EscenaDmxApp {
                     trigger_cue_list_transport(&st, &cl_id, &tr, None).await;
                 });
             }
+            WorkspaceAction::ToggleMidiLearn => {
+                let next = !self.midi_ui.workspace_learn_mode;
+                self.midi_ui.workspace_learn_mode = next;
+                self.midi_ui.learn_action_target = None;
+                self.midi_ui.learn_control_id = None;
+                if next {
+                    if self.midi_engine.is_input_connected() {
+                        self.set_toast(
+                            "MIDI Learn activo — haz clic en un control resaltado",
+                            MA_CYAN,
+                        );
+                    } else {
+                        self.set_toast(
+                            "MIDI Learn activo — conecta un controlador en F7 MIDI",
+                            MA_YELLOW,
+                        );
+                    }
+                } else {
+                    self.set_toast("MIDI Learn desactivado", MA_MUTED);
+                }
+            }
+            WorkspaceAction::CancelMidiLearn => {
+                self.midi_ui.learn_action_target = None;
+                self.set_toast("Aprendizaje cancelado", MA_MUTED);
+            }
+            WorkspaceAction::ArmMidiLearn { action, label } => {
+                self.midi_ui.workspace_learn_mode = true;
+                self.midi_ui.learn_control_id = None;
+                self.midi_ui.learn_action_target = Some((action, label.clone()));
+                self.set_toast(
+                    format!("Esperando MIDI para «{label}»..."),
+                    MA_YELLOW,
+                );
+            }
+            WorkspaceAction::UnbindMidiAction(target_action) => {
+                let removed = self.midi_store.unbind_action(&target_action);
+                if removed > 0 {
+                    self.save_midi_store();
+                    self.set_toast(
+                        format!("MIDI eliminado ({removed} control/es)"),
+                        MA_CYAN,
+                    );
+                }
+                self.midi_ui.learn_action_target = None;
+            }
+            WorkspaceAction::OpenMidiTab => {
+                self.midi_ui.learn_action_target = None;
+                self.tab = ConsoleTab::Midi;
+            }
         }
     }
 
@@ -2894,6 +2958,31 @@ impl EscenaDmxApp {
                     }
                 }
                 self.midi_ui.learn_control_id = None;
+                continue;
+            }
+
+            // 1b. Workspace MIDI Learn binds the next incoming message to the clicked Workspace/Fader control
+            if let Some((target_action, target_label)) = self.midi_ui.learn_action_target.clone() {
+                if ev.is_note_off {
+                    continue;
+                }
+                if let Some((ctrl_id, created_new)) =
+                    self.midi_store
+                        .bind_incoming_to_action(&ev, target_action, &target_label)
+                {
+                    self.midi_ui.live_values.insert(ctrl_id.clone(), ev.value);
+                    self.midi_ui.last_hit_ms.insert(ctrl_id.clone(), now);
+                    self.midi_ui.selected_control_id = Some(ctrl_id);
+                    let suffix = if created_new { " (nuevo)" } else { "" };
+                    self.set_toast(
+                        format!("MIDI Learn OK: {target_label} ↔ {}{suffix}", ev.format_short()),
+                        MA_GREEN,
+                    );
+                    store_changed = true;
+                } else {
+                    self.set_toast("Crea o selecciona una máquina en F7 MIDI", MA_YELLOW);
+                }
+                self.midi_ui.learn_action_target = None;
                 continue;
             }
 
@@ -3453,6 +3542,15 @@ impl EscenaDmxApp {
                     st.apply_state_patch(patch, Some("desktop".to_string())).await;
                 });
                 self.set_toast(format!("Página Faders P{}", target_pg + 1), MA_CYAN);
+            }
+            FaderDockAction::ArmMidiLearn { action, label } => {
+                self.midi_ui.workspace_learn_mode = true;
+                self.midi_ui.learn_control_id = None;
+                self.midi_ui.learn_action_target = Some((action, label.clone()));
+                self.set_toast(
+                    format!("Esperando MIDI para «{label}»..."),
+                    MA_YELLOW,
+                );
             }
         }
     }
