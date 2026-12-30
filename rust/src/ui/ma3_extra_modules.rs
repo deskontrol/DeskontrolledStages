@@ -181,7 +181,7 @@ pub fn render_groups_module(
 
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
                         let p = ui.painter();
-                        let accent = if is_custom { MA_CYAN } else { MA_YELLOW };
+                        let accent = if *is_custom { MA_CYAN } else { MA_YELLOW };
                         let border = if is_selected {
                             MA_YELLOW
                         } else if partial {
@@ -774,7 +774,7 @@ pub fn render_smart_view_module(
                                 let chip_col = cs
                                     .color_hex
                                     .as_deref()
-                                    .and_then(parse_hex_color)
+                                    .map(|h| parse_hex_color(h, MA_KEY))
                                     .unwrap_or(MA_KEY);
                                 let fg = if cs.color_hex.is_some() {
                                     text_contrast(chip_col)
@@ -822,7 +822,11 @@ pub fn render_smart_view_module(
                     ui.label(egui::RichText::new(&w.name).size(9.5).strong().color(MA_CYAN));
                     ui.horizontal_wrapped(|ui| {
                         for sl in &w.slots {
-                            let c = sl.color_hex.as_deref().and_then(parse_hex_color).unwrap_or(MA_KEY);
+                            let c = sl
+                                .color_hex
+                                .as_deref()
+                                .map(|h| parse_hex_color(h, MA_KEY))
+                                .unwrap_or(MA_KEY);
                             tiny_badge(ui, &sl.name, c);
                         }
                     });
@@ -1133,7 +1137,7 @@ pub fn render_macros_module(
                 .spacing([gap, gap])
                 .show(ui, |ui| {
                     for (i, m) in macros.iter().enumerate() {
-                        let col = parse_hex_color(&m.color_hex).unwrap_or(MA_CYAN);
+                        let col = parse_hex_color(&m.color_hex, MA_CYAN);
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(bw, 40.0), Sense::click());
                         let p = ui.painter();
                         p.rect(
@@ -1763,7 +1767,7 @@ pub fn render_layout_view_module(
             Sense::click()
         };
         let resp = ui.interact(tr, ui.id().with(("ws_layout_tile", widget_id, &tile.id)), sense);
-        let col = parse_hex_color(&tile.color_hex).unwrap_or(MA_CYAN);
+        let col = parse_hex_color(&tile.color_hex, MA_CYAN);
         let tp = ui.painter_at(rect);
         tp.rect(
             tr,
@@ -1786,7 +1790,7 @@ pub fn render_layout_view_module(
         } else if resp.clicked() {
             *action = match tile.kind.as_str() {
                 "color" => {
-                    let c = parse_hex_color(&tile.target_id).unwrap_or(col);
+                    let c = parse_hex_color(&tile.target_id, col);
                     Some(WorkspaceAction::ApplySwatchAll { r: c.r(), g: c.g(), b: c.b(), uv: 0 })
                 }
                 "scene" => Some(WorkspaceAction::Scene(SceneViewAction::TriggerScene(tile.target_id.clone()))),

@@ -550,15 +550,6 @@ fn parse_target_numbers(tok: &str, all_tokens: &[&str], idx: &mut usize) -> Opti
         return None;
     }
     let mut nums = Vec::new();
-    let mut push_range = |a: i32, b: i32| {
-        let lo = a.min(b).max(1);
-        let hi = a.max(b).min(256);
-        for n in lo..=hi {
-            if !nums.contains(&n) {
-                nums.push(n);
-            }
-        }
-    };
 
     // Handle "1+3+5" or single number
     for part in tok.split('+') {
@@ -575,7 +566,13 @@ fn parse_target_numbers(tok: &str, all_tokens: &[&str], idx: &mut usize) -> Opti
     if *idx + 2 < all_tokens.len() && all_tokens[*idx + 1].eq_ignore_ascii_case("THRU") {
         if let (Some(&start), Ok(end)) = (nums.last(), all_tokens[*idx + 2].parse::<i32>()) {
             nums.pop();
-            push_range(start, end);
+            let lo = start.min(end).max(1);
+            let hi = start.max(end).min(256);
+            for n in lo..=hi {
+                if !nums.contains(&n) {
+                    nums.push(n);
+                }
+            }
             *idx += 2;
         }
     }

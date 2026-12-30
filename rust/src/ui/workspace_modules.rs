@@ -1451,7 +1451,7 @@ fn render_executors_matrix_module(
 fn render_fx_layers_module(
     ui: &mut egui::Ui,
     widget_id: &str,
-    avail_h: f32,
+    _avail_h: f32,
     ctx: &WorkspaceCtx<'_>,
     action: &mut Option<WorkspaceAction>,
 ) {
