@@ -1,6 +1,7 @@
 pub mod app;
 pub mod brand;
 pub mod cues_view;
+pub mod dmx_test_view;
 pub mod fader_dock;
 pub mod fx_view;
 pub mod ma3_extra_modules;

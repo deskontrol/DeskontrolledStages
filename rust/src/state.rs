@@ -45,6 +45,26 @@ pub struct ArtNetRuntime {
     pub socket: Option<Arc<UdpSocket>>,
 }
 
+/// Non-persistent raw DMX override used by the F8 DMX Channel Tester.
+/// Kept separate from `artnet.dmx_buffer` and `artnet.config.universe` so exiting
+/// test mode restores the live show output immediately without altering project state.
+#[derive(Debug, Clone)]
+pub struct DmxTestOverride {
+    pub active: bool,
+    pub universe: u16,
+    pub channels: [u8; DMX_UNIVERSE_SIZE],
+}
+
+impl Default for DmxTestOverride {
+    fn default() -> Self {
+        Self {
+            active: false,
+            universe: 0,
+            channels: [0u8; DMX_UNIVERSE_SIZE],
+        }
+    }
+}
+
 impl Default for ArtNetRuntime {
     fn default() -> Self {
         Self {
@@ -75,6 +95,7 @@ pub struct AppState {
     pub base_dir: PathBuf,
     pub shared: RwLock<SharedConsoleState>,
     pub artnet: RwLock<ArtNetRuntime>,
+    pub dmx_test: RwLock<DmxTestOverride>,
     pub cue_runtime: RwLock<HashMap<String, CueRuntimeState>>,
     pub last_blended: RwLock<HashMap<String, FixtureValues>>,
     /// Live per-scene executor faders: scene_id -> (level_0_100, flash, activated_at_ms)
@@ -105,6 +126,7 @@ impl AppState {
             base_dir,
             shared: RwLock::new(initial),
             artnet: RwLock::new(ArtNetRuntime::default()),
+            dmx_test: RwLock::new(DmxTestOverride::default()),
             cue_runtime: RwLock::new(HashMap::new()),
             last_blended: RwLock::new(initial_blended),
             scene_faders: RwLock::new(HashMap::new()),
@@ -300,6 +322,16 @@ impl AppState {
     }
 
     pub async fn send_artdmx_frame(&self) -> (bool, String, Option<String>) {
+        // Read test override in its own short scope before locking artnet (zero deadlock risk)
+        let test_override = {
+            let t = self.dmx_test.read().await;
+            if t.active {
+                Some((t.universe, t.channels))
+            } else {
+                None
+            }
+        };
+
         let (enabled, socket_opt, universe, port, target_ip, seq, buf) = {
             let mut art = self.artnet.write().await;
             if !art.config.enabled {
@@ -320,14 +352,19 @@ impl AppState {
             } else {
                 art.sequence.wrapping_add(1)
             };
+            let (out_uni, out_buf) = if let Some((tu, tbuf)) = test_override {
+                (tu, tbuf)
+            } else {
+                (art.config.universe, art.dmx_buffer)
+            };
             (
                 art.config.enabled,
                 art.socket.clone(),
-                art.config.universe,
+                out_uni,
                 art.config.port,
                 art.config.target_ip.clone(),
                 art.sequence,
-                art.dmx_buffer,
+                out_buf,
             )
         };
 
@@ -372,6 +409,7 @@ impl AppState {
     }
 
     pub async fn rebuild_and_send_dmx(&self, override_values: Option<&HashMap<String, FixtureValues>>) {
+        let test_active = self.dmx_test.read().await.active;
         let buf = {
             let s = self.shared.read().await;
             let fixtures = s.fixtures.as_deref().unwrap_or(&[]);
@@ -391,6 +429,28 @@ impl AppState {
         {
             let mut art = self.artnet.write().await;
             art.dmx_buffer = buf;
+        }
+        if !test_active {
+            let _ = self.send_artdmx_frame().await;
+        }
+    }
+
+    pub async fn set_dmx_test_state(
+        &self,
+        active: bool,
+        universe: u16,
+        channels: [u8; DMX_UNIVERSE_SIZE],
+    ) {
+        let safe_uni = if is_valid_universe(universe) {
+            universe
+        } else {
+            self.artnet.read().await.config.universe
+        };
+        {
+            let mut t = self.dmx_test.write().await;
+            t.active = active;
+            t.universe = safe_uni;
+            t.channels = channels;
         }
         let _ = self.send_artdmx_frame().await;
     }

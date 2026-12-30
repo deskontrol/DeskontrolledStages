@@ -536,7 +536,7 @@ pub fn tiny_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 /// Active keycap navigation button matching the header in the Workspace reference.
 pub fn keycap_nav(ui: &mut egui::Ui, key_hint: &str, label: &str, active: bool) -> Response {
-    let size = Vec2::new(84.0, 38.0);
+    let size = Vec2::new(76.0, 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();

@@ -16,6 +16,7 @@ use crate::types::{
 };
 use crate::ui::brand::{draw_ds_inline_wordmark, draw_neon_brand_line, load_window_icon, BrandAssets};
 use crate::ui::cues_view::{show_cues_view, CuesAction};
+use crate::ui::dmx_test_view::{show_dmx_test_view, DmxTestAction, DmxTestUiState};
 use crate::ui::fader_dock::{show_ws_fader_dock, FaderDockAction, FaderDockState};
 use crate::ui::fx_view::{show_fx_view, FxAction};
 use crate::ui::ma3_extra_modules::{render_group_editor_modal, GroupEditorEvent};
@@ -53,6 +54,7 @@ enum ConsoleTab {
     Workspace,
     Settings,
     Midi,
+    DmxTest,
 }
 
 struct ActiveFade {
@@ -86,6 +88,7 @@ pub struct EscenaDmxApp {
     midi_store: MidiStorePersisted,
     midi_engine: MidiEngine,
     midi_ui: MidiUiState,
+    dmx_test_ui: DmxTestUiState,
     new_cue_scene_id: String,
     settings_form: SettingsFormState,
     show_stage_dock: bool,
@@ -187,6 +190,7 @@ impl EscenaDmxApp {
             midi_store,
             midi_engine,
             midi_ui: MidiUiState::default(),
+            dmx_test_ui: DmxTestUiState::default(),
             new_cue_scene_id: String::new(),
             settings_form,
             show_stage_dock: true,
@@ -378,6 +382,8 @@ impl EscenaDmxApp {
                 self.tab = ConsoleTab::Settings;
             } else if i.key_pressed(Key::F7) {
                 self.tab = ConsoleTab::Midi;
+            } else if i.key_pressed(Key::F8) {
+                self.tab = ConsoleTab::DmxTest;
             } else if i.key_pressed(Key::F11) {
                 toggle_fullscreen = true;
             } else if i.key_pressed(Key::Space) {
@@ -602,6 +608,15 @@ impl eframe::App for EscenaDmxApp {
 
         // Advance stopwatch, countdown, and timecode clocks; dispatch fired timecode events
         let tc_fired = self.ma3_tools.tick(now_ms());
+        // Advance DMX channel test sweep (continues cleanly even when peeking at other tabs)
+        if self.dmx_test_ui.tick(now_ms()) {
+            let st = Arc::clone(&self.state);
+            let uni = self.dmx_test_ui.universe;
+            let chans = self.dmx_test_ui.channels;
+            self.rt.spawn(async move {
+                st.set_dmx_test_state(true, uni, chans).await;
+            });
+        }
         for ev in tc_fired {
             match ev.action_kind.as_str() {
                 "cue-go" => {
@@ -689,6 +704,8 @@ impl eframe::App for EscenaDmxApp {
         } else if has_fx_scene_preview
             || self.ma3_tools.needs_fast_repaint()
             || self.midi_ui.workspace_learn_mode
+            || self.dmx_test_ui.sweep_running
+            || (self.tab == ConsoleTab::DmxTest && self.dmx_test_ui.active)
             || (self.midi_store.enabled && self.midi_engine.is_input_connected())
         {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -709,7 +726,7 @@ impl eframe::App for EscenaDmxApp {
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
                 let left_w = 248.0_f32;
-                let nav_w = 574.0_f32;
+                let nav_w = 640.0_f32;
                 let right_min_w = 446.0_f32;
                 let single_row = total_w >= left_w + nav_w + right_min_w + 24.0;
 
@@ -766,6 +783,7 @@ impl eframe::App for EscenaDmxApp {
                                     (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                     (ConsoleTab::Settings, "F6", "PATCH / NET"),
                                     (ConsoleTab::Midi, "F7", "MIDI"),
+                                    (ConsoleTab::DmxTest, "F8", "TEST DMX"),
                                 ];
                                 for (t, key_h, lbl) in nav_items {
                                     if keycap_nav(ui, key_h, lbl, self.tab == t).clicked() {
@@ -983,6 +1001,7 @@ impl eframe::App for EscenaDmxApp {
                                 (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                 (ConsoleTab::Settings, "F6", "PATCH / NET"),
                                 (ConsoleTab::Midi, "F7", "MIDI"),
+                                (ConsoleTab::DmxTest, "F8", "TEST DMX"),
                             ];
                             for (t, key_h, lbl) in nav_items {
                                 if keycap_nav(ui, key_h, lbl, self.tab == t).clicked() {
@@ -1037,8 +1056,29 @@ impl eframe::App for EscenaDmxApp {
                         self.brand.show_icon(ui, 15.0);
                         draw_ds_inline_wordmark(ui, 9.5);
                         ui.separator();
-                        let proj_txt = format!("{project_name} · F1-F6 Vistas · F11 Pantalla completa · 1-9 Escenas · G Go · B Back · T Tap BPM · Espacio Blackout");
+                        let proj_txt = format!("{project_name} · F1-F8 Vistas · F11 Pantalla completa · 1-9 Escenas · G Go · B Back · T Tap BPM · Espacio Blackout");
                         ui.label(egui::RichText::new(proj_txt).size(10.0).color(MA_DIM));
+                        if self.dmx_test_ui.active && self.tab != ConsoleTab::DmxTest {
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "● TEST DMX U{} ACTIVO",
+                                            self.dmx_test_ui.universe
+                                        ))
+                                        .size(9.8)
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                    )
+                                    .fill(MA_YELLOW),
+                                )
+                                .on_hover_text("Ir a F8 Test DMX")
+                                .clicked()
+                            {
+                                self.tab = ConsoleTab::DmxTest;
+                            }
+                        }
 
                         if let Some((ref msg, col, until)) = self.toast {
                             if now_ms() < until {
@@ -1068,8 +1108,8 @@ impl eframe::App for EscenaDmxApp {
                 });
         }
 
-        // ── Optional Dockable Right Stage Plot Panel (hidden on Workspace & MIDI so they get 100% width) ──
-        if !matches!(self.tab, ConsoleTab::Workspace | ConsoleTab::Midi)
+        // ── Optional Dockable Right Stage Plot Panel (hidden on Workspace, MIDI & DMX Test so they get 100% width) ──
+        if !matches!(self.tab, ConsoleTab::Workspace | ConsoleTab::Midi | ConsoleTab::DmxTest)
             && self.show_stage_dock
             && !self.stage_popout_open
         {
@@ -1491,6 +1531,41 @@ impl eframe::App for EscenaDmxApp {
                             &ma3_faders,
                             blackout,
                         );
+                    }
+                }
+                ConsoleTab::DmxTest => {
+                    if let Some(dact) = show_dmx_test_view(
+                        ui,
+                        &mut self.dmx_test_ui,
+                        &artnet_status,
+                        &fixtures,
+                        &library,
+                    ) {
+                        let st = Arc::clone(&self.state);
+                        match dact {
+                            DmxTestAction::ApplyTestOutput {
+                                active,
+                                universe,
+                                channels,
+                            } => {
+                                self.rt.spawn(async move {
+                                    st.set_dmx_test_state(active, universe, channels).await;
+                                });
+                            }
+                            DmxTestAction::ExitTestMode => {
+                                self.rt.spawn(async move {
+                                    {
+                                        let mut t = st.dmx_test.write().await;
+                                        t.active = false;
+                                    }
+                                    st.rebuild_and_send_dmx(None).await;
+                                });
+                                self.set_toast("Modo Test DMX desactivado — salida en directo restaurada", MA_CYAN);
+                            }
+                            DmxTestAction::OpenNetworkSettings => {
+                                self.tab = ConsoleTab::Settings;
+                            }
+                        }
                     }
                 }
             });
