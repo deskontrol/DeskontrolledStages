@@ -20,11 +20,12 @@ Aplicación de escritorio nativa para Windows, macOS y Linux construida con **Ru
 
 | Tecla | Acción |
 | --- | --- |
-| `F1` – `F5` | Cambiar de pestaña (`Escenas`, `Manual`, `Wolfmix FX`, `Cues / MA3`, `Patch / Art-Net`) |
+| `F1` – `F5` | Cambiar de pestaña (`Escenas`, `Manual`, `FX`, `Cues / MA3`, `Patch / Art-Net`) |
 | `1` – `9` | Disparar la escena con ese atajo |
 | `Espacio` | Activar / desactivar **Blackout** |
 | `G` / `B` | **GO** / **BACK** en la CueList activa |
 | `T` | **TAP BPM** |
+| `F11` | Alternar **pantalla completa** |
 
 ## Motor backend embebido (`src/`)
 

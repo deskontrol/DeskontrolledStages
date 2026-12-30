@@ -883,7 +883,7 @@ pub fn default_workspaces() -> Vec<WorkspaceLayout> {
             name: "MA3 + Wolfmix".to_string(),
             widgets: vec![
                 widget("w-mw-master", "master", "Master & Blackout", 1, 1, 3, 3),
-                widget("w-mw-wolfmix", "wolfmix-fx", "Wolfmix FX", 4, 1, 4, 3),
+                widget("w-mw-wolfmix", "wolfmix-fx", "FX", 4, 1, 4, 3),
                 widget("w-mw-cues", "cue-editor", "Cue Table", 8, 1, 5, 3),
                 widget("w-mw-scenes", "scenes", "Escenas", 1, 4, 3, 2),
                 widget("w-mw-executors", "executors", "Ejecutores", 4, 4, 6, 2),
@@ -896,7 +896,7 @@ pub fn default_workspaces() -> Vec<WorkspaceLayout> {
             widgets: vec![
                 widget("w-dir-scenes", "scenes", "Escenas", 1, 1, 7, 3),
                 widget("w-dir-stage", "stage", "Escenario", 8, 1, 5, 3),
-                widget("w-dir-fx", "wolfmix-fx", "Wolfmix FX", 1, 4, 5, 2),
+                widget("w-dir-fx", "wolfmix-fx", "FX", 1, 4, 5, 2),
                 widget("w-dir-exec", "executors", "Ejecutores", 6, 4, 4, 2),
                 widget("w-dir-master", "master", "Master", 10, 4, 3, 2),
             ],

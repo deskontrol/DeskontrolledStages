@@ -28,7 +28,7 @@ pub struct ModuleMeta {
 /// Catalog of grid-placeable Workspace modules (`ma3-faders` is permanently docked at bottom).
 pub const WORKSPACE_MODULE_CATALOG: [ModuleMeta; 15] = [
     ModuleMeta { widget_type: "master", label: "Master & Blackout", description: "Pad Blackout, fader dimmer vertical, Full On y Fade Time", default_col_span: 3, default_row_span: 3 },
-    ModuleMeta { widget_type: "wolfmix-fx", label: "Wolfmix FX", description: "Racks Color/Move/Beam/Ópt, espectro vivo y encoders Speed/Size", default_col_span: 4, default_row_span: 3 },
+    ModuleMeta { widget_type: "wolfmix-fx", label: "FX", description: "Racks Color/Move/Beam/Ópt, espectro vivo y encoders Speed/Size", default_col_span: 4, default_row_span: 3 },
     ModuleMeta { widget_type: "cue-editor", label: "Cue Table", description: "Tabla compacta de cues con botones altos GO / BACK", default_col_span: 5, default_row_span: 3 },
     ModuleMeta { widget_type: "scenes", label: "Escenas", description: "Botonera numerada compacta con halo de color y barra de nivel", default_col_span: 3, default_row_span: 2 },
     ModuleMeta { widget_type: "executors", label: "Ejecutores", description: "Matriz densa de pads luminosos para escenas y presets FX", default_col_span: 6, default_row_span: 2 },

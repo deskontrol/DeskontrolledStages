@@ -72,6 +72,7 @@ pub struct EscenaDmxApp {
     settings_form: SettingsFormState,
     show_stage_dock: bool,
     stage_popout_open: bool,
+    is_fullscreen: bool,
     stage_edit_mode: bool,
     stage_drag: StageDragState,
     save_scene_modal: bool,
@@ -146,6 +147,7 @@ impl EscenaDmxApp {
             settings_form,
             show_stage_dock: true,
             stage_popout_open: false,
+            is_fullscreen: false,
             stage_edit_mode: false,
             stage_drag: StageDragState::default(),
             save_scene_modal: false,
@@ -315,6 +317,7 @@ impl EscenaDmxApp {
         let mut go_cue = false;
         let mut back_cue = false;
         let mut tap = false;
+        let mut toggle_fullscreen = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::F1) {
@@ -329,6 +332,8 @@ impl EscenaDmxApp {
                 self.tab = ConsoleTab::Workspace;
             } else if i.key_pressed(Key::F6) {
                 self.tab = ConsoleTab::Settings;
+            } else if i.key_pressed(Key::F11) {
+                toggle_fullscreen = true;
             } else if i.key_pressed(Key::Space) {
                 toggle_bo = true;
             } else if i.key_pressed(Key::G) {
@@ -388,6 +393,18 @@ impl EscenaDmxApp {
         if tap {
             self.trigger_tap_bpm();
         }
+        if toggle_fullscreen {
+            self.toggle_fullscreen(ctx);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let current = ctx
+            .input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.is_fullscreen);
+        let next = !current;
+        self.is_fullscreen = next;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
     }
 
     fn save_current_project(&mut self) {
@@ -437,6 +454,9 @@ impl EscenaDmxApp {
 impl eframe::App for EscenaDmxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.brand.ensure_loaded(ctx);
+        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = fs;
+        }
         self.step_scene_fade();
 
         // Drain async gdtf-share.com events
@@ -558,7 +578,7 @@ impl eframe::App for EscenaDmxApp {
                 let total_w = ui.available_width();
                 let left_w = 248.0_f32;
                 let nav_w = 506.0_f32;
-                let right_min_w = 420.0_f32;
+                let right_min_w = 458.0_f32;
                 let single_row = total_w >= left_w + nav_w + right_min_w + 24.0;
 
                 if single_row {
@@ -609,7 +629,7 @@ impl eframe::App for EscenaDmxApp {
                                 let nav_items = [
                                     (ConsoleTab::Scenes, "F1", "ESCENAS"),
                                     (ConsoleTab::Manual, "F2", "MANUAL"),
-                                    (ConsoleTab::Fx, "F3", "WOLFMIX FX"),
+                                    (ConsoleTab::Fx, "F3", "FX"),
                                     (ConsoleTab::Cues, "F4", "CUELISTS"),
                                     (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                     (ConsoleTab::Settings, "F6", "PATCH / NET"),
@@ -631,6 +651,11 @@ impl eframe::App for EscenaDmxApp {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+
+                                // Fullscreen toggle button (F11) with crisp GPU-painted corner brackets
+                                if fullscreen_icon_button(ui, self.is_fullscreen).clicked() {
+                                    self.toggle_fullscreen(ctx);
+                                }
 
                                 // BPM + TAP pill
                                 egui::Frame::new()
@@ -811,13 +836,16 @@ impl eframe::App for EscenaDmxApp {
                             if ui.small_button("TAP").clicked() {
                                 self.trigger_tap_bpm();
                             }
+                            if fullscreen_icon_button(ui, self.is_fullscreen).clicked() {
+                                self.toggle_fullscreen(ctx);
+                            }
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let nav_items = [
                                 (ConsoleTab::Scenes, "F1", "ESCENAS"),
                                 (ConsoleTab::Manual, "F2", "MANUAL"),
-                                (ConsoleTab::Fx, "F3", "WOLFMIX FX"),
+                                (ConsoleTab::Fx, "F3", "FX"),
                                 (ConsoleTab::Cues, "F4", "CUELISTS"),
                                 (ConsoleTab::Workspace, "F5", "WORKSPACE"),
                                 (ConsoleTab::Settings, "F6", "PATCH / NET"),
@@ -867,7 +895,7 @@ impl eframe::App for EscenaDmxApp {
                         self.brand.show_icon(ui, 15.0);
                         draw_ds_inline_wordmark(ui, 9.5);
                         ui.separator();
-                        let proj_txt = format!("{project_name} · F1-F6 Vistas · 1-9 Escenas · G Go · B Back · T Tap BPM · Espacio Blackout");
+                        let proj_txt = format!("{project_name} · F1-F6 Vistas · F11 Pantalla completa · 1-9 Escenas · G Go · B Back · T Tap BPM · Espacio Blackout");
                         ui.label(egui::RichText::new(proj_txt).size(10.0).color(MA_DIM));
 
                         if let Some((ref msg, col, until)) = self.toast {
@@ -2436,6 +2464,87 @@ fn scope_fx_snapshot(
             }
         })
         .collect()
+}
+
+fn fullscreen_icon_button(ui: &mut egui::Ui, is_fullscreen: bool) -> egui::Response {
+    let size = Vec2::new(30.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if is_fullscreen {
+            Color32::from_rgb(0x16, 0x2B, 0x38)
+        } else if resp.hovered() {
+            Color32::from_rgb(0x2B, 0x35, 0x45)
+        } else {
+            MA_KEY
+        };
+        let border = if is_fullscreen {
+            MA_CYAN
+        } else if resp.hovered() {
+            MA_YELLOW
+        } else {
+            MA_BORDER
+        };
+        let fg = if is_fullscreen {
+            MA_CYAN
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            MA_MUTED
+        };
+
+        p.rect(
+            rect,
+            CornerRadius::same(5),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon = rect.shrink(7.5);
+        let stroke = Stroke::new(1.6_f32, fg);
+        let arm = 4.5_f32;
+
+        if is_fullscreen {
+            // Inward corner brackets (exit fullscreen)
+            let mx = icon.left() + arm;
+            let rx = icon.right() - arm;
+            let my = icon.top() + arm;
+            let by = icon.bottom() - arm;
+            // top-left
+            p.line_segment([egui::Pos2::new(icon.left(), my), egui::Pos2::new(mx, my)], stroke);
+            p.line_segment([egui::Pos2::new(mx, icon.top()), egui::Pos2::new(mx, my)], stroke);
+            // top-right
+            p.line_segment([egui::Pos2::new(icon.right(), my), egui::Pos2::new(rx, my)], stroke);
+            p.line_segment([egui::Pos2::new(rx, icon.top()), egui::Pos2::new(rx, my)], stroke);
+            // bottom-left
+            p.line_segment([egui::Pos2::new(icon.left(), by), egui::Pos2::new(mx, by)], stroke);
+            p.line_segment([egui::Pos2::new(mx, icon.bottom()), egui::Pos2::new(mx, by)], stroke);
+            // bottom-right
+            p.line_segment([egui::Pos2::new(icon.right(), by), egui::Pos2::new(rx, by)], stroke);
+            p.line_segment([egui::Pos2::new(rx, icon.bottom()), egui::Pos2::new(rx, by)], stroke);
+        } else {
+            // Outward corner brackets (enter fullscreen)
+            // top-left
+            p.line_segment([icon.left_top(), egui::Pos2::new(icon.left() + arm, icon.top())], stroke);
+            p.line_segment([icon.left_top(), egui::Pos2::new(icon.left(), icon.top() + arm)], stroke);
+            // top-right
+            p.line_segment([icon.right_top(), egui::Pos2::new(icon.right() - arm, icon.top())], stroke);
+            p.line_segment([icon.right_top(), egui::Pos2::new(icon.right(), icon.top() + arm)], stroke);
+            // bottom-left
+            p.line_segment([icon.left_bottom(), egui::Pos2::new(icon.left() + arm, icon.bottom())], stroke);
+            p.line_segment([icon.left_bottom(), egui::Pos2::new(icon.left(), icon.bottom() - arm)], stroke);
+            // bottom-right
+            p.line_segment([icon.right_bottom(), egui::Pos2::new(icon.right() - arm, icon.bottom())], stroke);
+            p.line_segment([icon.right_bottom(), egui::Pos2::new(icon.right(), icon.bottom() - arm)], stroke);
+        }
+    }
+    let tip = if is_fullscreen {
+        "Salir de pantalla completa (F11)"
+    } else {
+        "Pantalla completa (F11)"
+    };
+    resp.on_hover_text(tip)
 }
 
 #[allow(dead_code)]
