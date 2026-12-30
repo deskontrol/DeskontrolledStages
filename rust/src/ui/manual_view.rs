@@ -1,7 +1,8 @@
 use crate::types::{FixtureConfig, FixtureValues, GdtfFixtureDefinition};
+use crate::ui::ma3_tools::FixtureGroup;
 use crate::ui::theme::{
-    panel_frame, MA_AMBER, MA_BORDER, MA_CYAN, MA_DIM, MA_GREEN, MA_KEY, MA_MUTED, MA_PURPLE,
-    MA_RED, MA_TEXT, MA_VOID, MA_YELLOW,
+    panel_frame, parse_hex_color, MA_AMBER, MA_BORDER, MA_CYAN, MA_DIM, MA_GREEN, MA_KEY, MA_MUTED,
+    MA_PURPLE, MA_RED, MA_TEXT, MA_VOID, MA_YELLOW,
 };
 use crate::ui::widgets::{color_wheel_picker, ma3_vslider, rotary_knob, tiny_badge};
 use eframe::egui::{
@@ -43,6 +44,7 @@ pub enum ManualAction {
     ApplySwatchSelected { ids: Vec<String>, r: u8, g: u8, b: u8, uv: u8 },
     SetAllDim(u8),
     OpenSaveScene,
+    OpenGroupEditor(Option<String>),
 }
 
 const SWATCHES: [(&str, Color32, u8); 7] = [
@@ -59,6 +61,7 @@ const SWATCHES: [(&str, Color32, u8); 7] = [
 pub fn show_manual_view(
     ui: &mut egui::Ui,
     fixtures: &[FixtureConfig],
+    groups: &[FixtureGroup],
     values: &HashMap<String, FixtureValues>,
     library: &[GdtfFixtureDefinition],
     selected_fixture_id: &mut Option<String>,
@@ -183,6 +186,74 @@ pub fn show_manual_view(
                                 *selection_anchor_id = Some(f.id.clone());
                             }
                         }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    ui.label(
+                        egui::RichText::new("GRUPOS:")
+                            .size(9.5)
+                            .strong()
+                            .color(MA_MUTED),
+                    );
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+                    for g in groups {
+                        let valid_ids: Vec<String> = g
+                            .fixture_ids
+                            .iter()
+                            .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                            .cloned()
+                            .collect();
+                        let is_active = !valid_ids.is_empty()
+                            && valid_ids.len() == selected_fixture_ids.len()
+                            && valid_ids.iter().all(|id| selected_fixture_ids.contains(id));
+                        let col = parse_hex_color(&g.color_hex, MA_CYAN);
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{} ({})", g.name, valid_ids.len()))
+                                        .size(9.5)
+                                        .strong()
+                                        .color(if is_active { Color32::BLACK } else { MA_TEXT }),
+                                )
+                                .fill(if is_active { col } else { MA_VOID })
+                                .stroke(Stroke::new(1.0_f32, col)),
+                            )
+                            .on_hover_text(
+                                "Clic: seleccionar grupo · Shift: sumar · Clic der.: editar",
+                            );
+                        if resp.clicked() {
+                            if shift_held {
+                                for id in &valid_ids {
+                                    if !selected_fixture_ids.contains(id) {
+                                        selected_fixture_ids.push(id.clone());
+                                    }
+                                }
+                            } else if !valid_ids.is_empty() {
+                                *selected_fixture_ids = valid_ids;
+                            }
+                            *selected_fixture_id = selected_fixture_ids.first().cloned();
+                            *selection_anchor_id = selected_fixture_ids.first().cloned();
+                        } else if resp.secondary_clicked() {
+                            action = Some(ManualAction::OpenGroupEditor(Some(g.id.clone())));
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("+ Grupo")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(MA_CYAN),
+                            )
+                            .fill(MA_KEY),
+                        )
+                        .on_hover_text("Crear un nuevo grupo con la selección actual")
+                        .clicked()
+                    {
+                        action = Some(ManualAction::OpenGroupEditor(None));
                     }
                 });
             });

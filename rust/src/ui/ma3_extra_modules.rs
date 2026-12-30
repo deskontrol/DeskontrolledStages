@@ -1,8 +1,9 @@
 use crate::types::{now_ms, FixtureConfig, GdtfFixtureDefinition};
 use crate::ui::fx_view::FxAction;
 use crate::ui::ma3_tools::{
-    compute_auto_groups, compute_matricks_phases, format_mmss, format_mmss_d, format_wall_clock,
-    FixtureGroup, LayoutTile, Ma3Macro, MacroStep, MatricksConfig, PositionPreset, TimecodeEvent,
+    compute_auto_groups, compute_matricks_phases, dedup_preserve_order, default_group_color,
+    format_mmss, format_mmss_d, format_wall_clock, FixtureGroup, LayoutTile, Ma3Macro,
+    Ma3ToolsState, MacroStep, MatricksConfig, PositionPreset, TimecodeEvent, GROUP_COLOR_PALETTE,
 };
 use crate::ui::scenes_view::SceneViewAction;
 use crate::ui::stage_plot::{fixture_stage_pos, STAGE_H, STAGE_W};
@@ -88,7 +89,34 @@ fn avg_dim_pct(ids: &[String], ctx: &WorkspaceCtx<'_>) -> f32 {
     (sum / ids.len() as f32).clamp(0.0, 1.0)
 }
 
-/// 1. grandMA3 Groups Pool
+pub enum GroupEditorEvent {
+    Saved {
+        name: String,
+        fixture_ids: Vec<String>,
+        is_new: bool,
+    },
+    Duplicated {
+        name: String,
+    },
+    Deleted {
+        name: String,
+        removed_refs: usize,
+    },
+}
+
+fn valid_group_fixture_ids(raw_ids: &[String], fixtures: &[FixtureConfig]) -> Vec<String> {
+    raw_ids
+        .iter()
+        .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+        .cloned()
+        .collect()
+}
+
+fn matches_fixture_set(a: &[String], b: &[String]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().all(|id| b.contains(id))
+}
+
+/// 1. grandMA3 Groups Pool (full create / edit / duplicate / reorder / live level / safe delete)
 pub fn render_groups_module(
     ui: &mut egui::Ui,
     widget_id: &str,
@@ -101,21 +129,22 @@ pub fn render_groups_module(
     let custom_groups = ctx.ma3_tools.data.groups.clone();
     let shift_held = ui.input(|i| i.modifiers.shift);
 
-    // Compact creator bar
+    // Compact creator bar: quick input + quick create from selection + open full editor
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let tw = (avail_w - 64.0).max(80.0);
+        let tw = (avail_w - 122.0).max(60.0);
         ui.add_sized(
             [tw, 20.0],
             egui::TextEdit::singleline(&mut ctx.ma3_tools.new_group_name)
-                .hint_text("Nuevo grupo desde selección..."),
+                .hint_text("Nuevo grupo..."),
         );
         if ui
             .add_sized(
-                [56.0, 20.0],
-                egui::Button::new(egui::RichText::new("+ Grupo").size(9.5).strong().color(Color32::BLACK))
+                [50.0, 20.0],
+                egui::Button::new(egui::RichText::new("+ Sel").size(9.5).strong().color(Color32::BLACK))
                     .fill(MA_YELLOW),
             )
+            .on_hover_text("Crear grupo rápido con la selección actual")
             .clicked()
         {
             let ids = target_fixture_ids(ctx);
@@ -126,68 +155,275 @@ pub fn render_groups_module(
                 } else {
                     raw_name
                 };
+                let color_hex = GROUP_COLOR_PALETTE
+                    [ctx.ma3_tools.data.groups.len() % GROUP_COLOR_PALETTE.len()]
+                .1
+                .to_string();
+                let new_id = ctx.ma3_tools.next_group_id();
                 ctx.ma3_tools.data.groups.push(FixtureGroup {
-                    id: format!("grp-{}", now_ms()),
+                    id: new_id,
                     name,
-                    fixture_ids: ids,
+                    fixture_ids: dedup_preserve_order(ids),
+                    color_hex,
+                    description: String::new(),
+                    master_pct: 100,
                 });
                 ctx.ma3_tools.new_group_name.clear();
                 ctx.ma3_tools.dirty = true;
             }
         }
+        if ui
+            .add_sized(
+                [58.0, 20.0],
+                egui::Button::new(egui::RichText::new("+ Nuevo").size(9.5).strong().color(MA_CYAN))
+                    .fill(MA_KEY),
+            )
+            .on_hover_text("Abrir editor completo de grupos")
+            .clicked()
+        {
+            let ids = target_fixture_ids(ctx);
+            ctx.ma3_tools.open_new_group_editor(ids);
+        }
     });
+
+    // Active custom group quick-action strip (tracks exact selection match or last-clicked custom group)
+    let active_custom = custom_groups
+        .iter()
+        .find(|g| {
+            let valid = valid_group_fixture_ids(&g.fixture_ids, ctx.fixtures);
+            matches_fixture_set(&valid, ctx.selected_fixture_ids)
+        })
+        .or_else(|| {
+            ctx.ma3_tools
+                .active_custom_group_id
+                .as_deref()
+                .and_then(|aid| custom_groups.iter().find(|g| g.id == aid))
+        });
+    if let Some(ag) = active_custom {
+        let valid_ids = valid_group_fixture_ids(&ag.fixture_ids, ctx.fixtures);
+        let group_col = parse_hex_color(&ag.color_hex, MA_CYAN);
+        ui.add_space(3.0);
+        egui::Frame::new()
+            .fill(MA_VOID)
+            .stroke(Stroke::new(1.0_f32, group_col))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(&ag.name)
+                            .size(9.5)
+                            .strong()
+                            .color(group_col),
+                    );
+                    if ui
+                        .small_button("Editar")
+                        .on_hover_text("Editar nombre, color, orden y focos")
+                        .clicked()
+                    {
+                        ctx.ma3_tools.open_edit_group_editor(&ag.id);
+                    }
+                    if ui
+                        .add_enabled(
+                            !ctx.selected_fixture_ids.is_empty(),
+                            egui::Button::new(egui::RichText::new("Sob.").size(9.5)),
+                        )
+                        .on_hover_text("Sobrescribir focos del grupo con la selección actual")
+                        .clicked()
+                    {
+                        let sel = ctx.selected_fixture_ids.clone();
+                        ctx.ma3_tools.overwrite_group_fixtures(&ag.id, sel);
+                    }
+                    if ui
+                        .add_enabled(
+                            !ctx.selected_fixture_ids.is_empty(),
+                            egui::Button::new(egui::RichText::new("+Sum").size(9.5)),
+                        )
+                        .on_hover_text("Añadir (merge) la selección actual a este grupo")
+                        .clicked()
+                    {
+                        let sel = ctx.selected_fixture_ids.clone();
+                        ctx.ma3_tools.merge_group_fixtures(&ag.id, sel);
+                    }
+                    if ui
+                        .small_button("Dup")
+                        .on_hover_text("Duplicar este grupo")
+                        .clicked()
+                    {
+                        if let Some(new_id) = ctx.ma3_tools.duplicate_group(&ag.id) {
+                            ctx.ma3_tools.active_custom_group_id = Some(new_id);
+                        }
+                    }
+                    let pos = custom_groups.iter().position(|g| g.id == ag.id).unwrap_or(0);
+                    if ui
+                        .add_enabled(
+                            pos > 0,
+                            egui::Button::new(egui::RichText::new("←").size(9.5)),
+                        )
+                        .on_hover_text("Mover grupo a la izquierda")
+                        .clicked()
+                    {
+                        ctx.ma3_tools.move_group(&ag.id, -1);
+                    }
+                    if ui
+                        .add_enabled(
+                            pos + 1 < custom_groups.len(),
+                            egui::Button::new(egui::RichText::new("→").size(9.5)),
+                        )
+                        .on_hover_text("Mover grupo a la derecha")
+                        .clicked()
+                    {
+                        ctx.ma3_tools.move_group(&ag.id, 1);
+                    }
+                    if ui
+                        .small_button("0%")
+                        .on_hover_text("Apagar todos los focos del grupo")
+                        .clicked()
+                    {
+                        let map = valid_ids.iter().map(|id| (id.clone(), 0u8)).collect();
+                        *action = Some(WorkspaceAction::SetFixtureDimMap(map));
+                    }
+                    if ui
+                        .small_button(egui::RichText::new("FL").color(MA_YELLOW))
+                        .on_hover_text(format!(
+                            "Encender grupo al tope de su master ({}%)",
+                            ag.master_pct
+                        ))
+                        .clicked()
+                    {
+                        let dim = ((ag.master_pct.min(100) as f32 / 100.0) * 255.0).round() as u8;
+                        let map = valid_ids.iter().map(|id| (id.clone(), dim)).collect();
+                        *action = Some(WorkspaceAction::SetFixtureDimMap(map));
+                    }
+
+                    let mut dim_pct = (avg_dim_pct(&valid_ids, ctx) * 100.0).round();
+                    let slider = ui.add_sized(
+                        [62.0, 14.0],
+                        egui::Slider::new(&mut dim_pct, 0.0..=100.0).show_value(false),
+                    );
+                    if slider.changed() {
+                        let scaled =
+                            ((dim_pct / 100.0) * (ag.master_pct.min(100) as f32 / 100.0) * 255.0)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        let map = valid_ids.iter().map(|id| (id.clone(), scaled)).collect();
+                        *action = Some(WorkspaceAction::SetFixtureDimMap(map));
+                    }
+
+                    let confirming =
+                        ctx.ma3_tools.pending_delete_group_id.as_deref() == Some(ag.id.as_str());
+                    if confirming {
+                        let impact = ctx.ma3_tools.group_delete_impact(&ag.id);
+                        let warn_txt = if impact.total() > 0 {
+                            format!("¿Borrar (+{} ref)?", impact.total())
+                        } else {
+                            "¿Borrar?".to_string()
+                        };
+                        ui.label(egui::RichText::new(warn_txt).size(9.0).color(MA_RED));
+                        if ui
+                            .small_button(egui::RichText::new("Sí").color(MA_RED))
+                            .clicked()
+                        {
+                            ctx.ma3_tools.delete_group(&ag.id);
+                        }
+                        if ui.small_button("No").clicked() {
+                            ctx.ma3_tools.pending_delete_group_id = None;
+                        }
+                    } else if ui
+                        .small_button(egui::RichText::new("Del").color(MA_RED))
+                        .on_hover_text("Eliminar este grupo (con confirmación)")
+                        .clicked()
+                    {
+                        ctx.ma3_tools.pending_delete_group_id = Some(ag.id.clone());
+                    }
+                });
+            });
+    }
+
     ui.add_space(4.0);
 
     let scroll_h = ui.available_height().max(24.0);
-    let mut delete_id: Option<String> = None;
+    let mut edit_group_id: Option<String> = None;
+    let mut clone_auto: Option<(String, Vec<String>, String)> = None;
     let gap = 5.0_f32;
     let cols = ((avail_w + gap) / 88.0).floor().clamp(2.0, 8.0) as usize;
     let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(62.0, 128.0);
-    let tile_h = 44.0_f32;
+    let tile_h = 46.0_f32;
 
     egui::ScrollArea::vertical()
         .id_salt(format!("ws_groups_{widget_id}"))
         .max_height(scroll_h)
         .show(ui, |ui| {
-            let mut items: Vec<(String, String, Vec<String>, bool)> = auto_groups
+            struct GroupTileItem {
+                id: String,
+                name: String,
+                description: String,
+                ids: Vec<String>,
+                color_hex: String,
+                master_pct: u8,
+                is_custom: bool,
+            }
+
+            let mut items: Vec<GroupTileItem> = auto_groups
                 .into_iter()
-                .map(|(id, name, ids)| (id, name, ids, false))
+                .map(|(id, name, ids)| GroupTileItem {
+                    id,
+                    name,
+                    description: String::new(),
+                    ids,
+                    color_hex: "#FACC15".to_string(),
+                    master_pct: 100,
+                    is_custom: false,
+                })
                 .collect();
             for g in &custom_groups {
-                let valid: Vec<String> = g
-                    .fixture_ids
-                    .iter()
-                    .filter(|fid| ctx.fixtures.iter().any(|f| f.id == **fid))
-                    .cloned()
-                    .collect();
-                items.push((g.id.clone(), g.name.clone(), valid, true));
+                let valid = valid_group_fixture_ids(&g.fixture_ids, ctx.fixtures);
+                items.push(GroupTileItem {
+                    id: g.id.clone(),
+                    name: g.name.clone(),
+                    description: g.description.clone(),
+                    ids: valid,
+                    color_hex: g.color_hex.clone(),
+                    master_pct: g.master_pct,
+                    is_custom: true,
+                });
             }
 
             if items.is_empty() {
-                ui.label(egui::RichText::new("Sin focos parcheados.").size(10.5).color(MA_DIM));
+                ui.label(
+                    egui::RichText::new("Sin focos parcheados. Usa '+ Nuevo' para crear un grupo.")
+                        .size(10.5)
+                        .color(MA_DIM),
+                );
                 return;
             }
 
             egui::Grid::new(format!("ws_groups_grid_{widget_id}"))
                 .spacing([gap, gap])
                 .show(ui, |ui| {
-                    for (idx, (gid, name, ids, is_custom)) in items.iter().enumerate() {
-                        let is_selected = !ids.is_empty()
-                            && ids.iter().all(|id| ctx.selected_fixture_ids.contains(id))
-                            && ctx.selected_fixture_ids.len() == ids.len();
+                    for (idx, item) in items.iter().enumerate() {
+                        let is_selected = matches_fixture_set(&item.ids, ctx.selected_fixture_ids);
                         let partial = !is_selected
-                            && ids.iter().any(|id| ctx.selected_fixture_ids.contains(id));
-                        let avg = avg_dim_pct(ids, ctx);
+                            && item.ids.iter().any(|id| ctx.selected_fixture_ids.contains(id));
+                        let avg = avg_dim_pct(&item.ids, ctx);
 
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
                         let p = ui.painter();
-                        let accent = if *is_custom { MA_CYAN } else { MA_YELLOW };
+                        let accent = if item.is_custom {
+                            parse_hex_color(&item.color_hex, MA_CYAN)
+                        } else {
+                            MA_YELLOW
+                        };
                         let border = if is_selected {
                             MA_YELLOW
                         } else if partial {
-                            MA_CYAN
+                            accent
                         } else if resp.hovered() {
                             MA_BORDER_STRONG
+                        } else if item.is_custom {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
                         } else {
                             MA_BORDER
                         };
@@ -204,23 +440,39 @@ pub fn render_groups_module(
                             Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, border),
                             StrokeKind::Inside,
                         );
+                        // Thin top color strip for custom groups
+                        if item.is_custom {
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+                                    Vec2::new((rect.width() - 2.0).max(0.0), 2.5),
+                                ),
+                                CornerRadius::same(2),
+                                accent,
+                            );
+                        }
                         p.text(
-                            Pos2::new(rect.left() + 5.0, rect.top() + 8.0),
+                            Pos2::new(rect.left() + 5.0, rect.top() + 10.0),
                             Align2::LEFT_CENTER,
                             format!("G{}", idx + 1),
                             FontId::monospace(8.5),
                             accent,
                         );
+                        let top_right = if item.is_custom && item.master_pct < 100 {
+                            format!("{} M{}%", item.ids.len(), item.master_pct)
+                        } else {
+                            format!("{}", item.ids.len())
+                        };
                         p.text(
-                            Pos2::new(rect.right() - 5.0, rect.top() + 8.0),
+                            Pos2::new(rect.right() - 5.0, rect.top() + 10.0),
                             Align2::RIGHT_CENTER,
-                            format!("{}", ids.len()),
-                            FontId::monospace(8.5),
+                            top_right,
+                            FontId::monospace(8.0),
                             MA_MUTED,
                         );
-                        let short: String = name.chars().take(13).collect();
+                        let short: String = item.name.chars().take(13).collect();
                         p.text(
-                            Pos2::new(rect.center().x, rect.center().y + 1.0),
+                            Pos2::new(rect.center().x, rect.center().y + 2.0),
                             Align2::CENTER_CENTER,
                             short,
                             FontId::proportional(10.0),
@@ -230,35 +482,70 @@ pub fn render_groups_module(
                             Pos2::new(rect.left() + 4.0, rect.bottom() - 7.0),
                             Pos2::new(rect.right() - 4.0, rect.bottom() - 3.5),
                         );
-                        p.rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(0x1E, 0x25, 0x31));
+                        p.rect_filled(
+                            bar,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x1E, 0x25, 0x31),
+                        );
                         if avg > 0.01 {
                             p.rect_filled(
-                                Rect::from_min_size(bar.min, Vec2::new(bar.width() * avg, bar.height())),
+                                Rect::from_min_size(
+                                    bar.min,
+                                    Vec2::new(bar.width() * avg, bar.height()),
+                                ),
                                 CornerRadius::same(2),
                                 accent,
                             );
                         }
 
-                        let hint = if *is_custom {
-                            format!("{name} ({} focos)\nClic: seleccionar · Shift: sumar · Clic der.: borrar", ids.len())
+                        let desc_line = if item.description.is_empty() {
+                            String::new()
                         } else {
-                            format!("{name} ({} focos)\nClic: seleccionar · Shift: sumar", ids.len())
+                            format!("\n{}", item.description)
+                        };
+                        let hint = if item.is_custom {
+                            format!(
+                                "{} ({} focos · Master {}%){desc_line}\nClic: seleccionar · Shift: sumar · Clic der.: editar",
+                                item.name,
+                                item.ids.len(),
+                                item.master_pct
+                            )
+                        } else {
+                            format!(
+                                "{} ({} focos · auto)\nClic: seleccionar · Shift: sumar · Clic der.: clonar como editable",
+                                item.name,
+                                item.ids.len()
+                            )
                         };
                         let resp = resp.on_hover_text(hint);
                         if resp.clicked() {
+                            ctx.ma3_tools.pending_delete_group_id = None;
+                            if item.is_custom {
+                                ctx.ma3_tools.active_custom_group_id = Some(item.id.clone());
+                            } else {
+                                ctx.ma3_tools.active_custom_group_id = None;
+                            }
                             if shift_held {
                                 let mut next = ctx.selected_fixture_ids.clone();
-                                for id in ids {
+                                for id in &item.ids {
                                     if !next.contains(id) {
                                         next.push(id.clone());
                                     }
                                 }
                                 *action = Some(WorkspaceAction::SelectFixtures(next));
                             } else {
-                                *action = Some(WorkspaceAction::SelectFixtures(ids.clone()));
+                                *action = Some(WorkspaceAction::SelectFixtures(item.ids.clone()));
                             }
-                        } else if *is_custom && resp.secondary_clicked() {
-                            delete_id = Some(gid.clone());
+                        } else if resp.secondary_clicked() {
+                            if item.is_custom {
+                                edit_group_id = Some(item.id.clone());
+                            } else {
+                                clone_auto = Some((
+                                    format!("{} (copia)", item.name),
+                                    item.ids.clone(),
+                                    default_group_color(),
+                                ));
+                            }
                         }
 
                         if (idx + 1) % cols == 0 {
@@ -268,10 +555,449 @@ pub fn render_groups_module(
                 });
         });
 
-    if let Some(did) = delete_id {
-        ctx.ma3_tools.data.groups.retain(|g| g.id != did);
-        ctx.ma3_tools.dirty = true;
+    if let Some(eid) = edit_group_id {
+        ctx.ma3_tools.open_edit_group_editor(&eid);
     }
+    if let Some((cname, cids, ccol)) = clone_auto {
+        ctx.ma3_tools.clone_to_group_editor(&cname, cids, &ccol);
+    }
+}
+
+/// Standalone root-level modal for creating, editing, reordering, duplicating, and safely deleting groups.
+pub fn render_group_editor_modal(
+    ctx: &egui::Context,
+    ma3_tools: &mut Ma3ToolsState,
+    fixtures: &[FixtureConfig],
+    current_selection: &[String],
+) -> Option<GroupEditorEvent> {
+    if ma3_tools.group_editor.is_none() {
+        return None;
+    }
+
+    let is_editing = ma3_tools
+        .group_editor
+        .as_ref()
+        .and_then(|d| d.editing_id.as_ref())
+        .is_some();
+    let title = if is_editing {
+        "Editar Grupo"
+    } else {
+        "Nuevo Grupo"
+    };
+
+    let mut open = true;
+    let mut event: Option<GroupEditorEvent> = None;
+    let mut should_save = false;
+    let mut should_cancel = false;
+    let mut duplicate_id: Option<String> = None;
+    let mut delete_id: Option<String> = None;
+
+    let impact = ma3_tools
+        .group_editor
+        .as_ref()
+        .and_then(|d| d.editing_id.as_deref())
+        .map(|id| ma3_tools.group_delete_impact(id))
+        .unwrap_or_default();
+
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(600.0)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let Some(draft) = ma3_tools.group_editor.as_mut() else {
+                return;
+            };
+
+            egui::Grid::new("ma3_group_editor_form")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Nombre *:");
+                    let name_resp = ui.add_sized(
+                        [280.0, 22.0],
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .hint_text("Ej. Wash Frontal, Contras, Spots..."),
+                    );
+                    if name_resp.changed() {
+                        draft.error = None;
+                    }
+                    ui.end_row();
+
+                    ui.label("Nota:");
+                    ui.add_sized(
+                        [280.0, 22.0],
+                        egui::TextEdit::singleline(&mut draft.description)
+                            .hint_text("Descripción opcional del grupo"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Color:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (cname, hex) in GROUP_COLOR_PALETTE {
+                            let c = parse_hex_color(hex, MA_CYAN);
+                            let selected = draft.color_hex.eq_ignore_ascii_case(hex);
+                            let (sr, sr_resp) =
+                                ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+                            ui.painter().rect(
+                                sr,
+                                CornerRadius::same(4),
+                                c,
+                                Stroke::new(
+                                    if selected { 2.2_f32 } else { 1.0_f32 },
+                                    if selected { Color32::WHITE } else { MA_BORDER },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if sr_resp.on_hover_text(*cname).clicked() {
+                                draft.color_hex = (*hex).to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Group Master:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut draft.master_pct, 0..=100).suffix("%"));
+                        ui.label(
+                            egui::RichText::new("Tope al lanzar FL / fader del grupo")
+                                .size(9.5)
+                                .color(MA_DIM),
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.separator();
+
+            // Batch fixture selection presets
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.label(
+                    egui::RichText::new("Selección rápida:")
+                        .size(10.0)
+                        .strong()
+                        .color(MA_MUTED),
+                );
+                if ui.small_button("Todos").clicked() {
+                    draft.fixture_ids = fixtures.iter().map(|f| f.id.clone()).collect();
+                }
+                if ui.small_button("Ninguno").clicked() {
+                    draft.fixture_ids.clear();
+                }
+                if ui.small_button("Impares").clicked() {
+                    draft.fixture_ids = fixtures
+                        .iter()
+                        .filter(|f| f.number % 2 == 1)
+                        .map(|f| f.id.clone())
+                        .collect();
+                }
+                if ui.small_button("Pares").clicked() {
+                    draft.fixture_ids = fixtures
+                        .iter()
+                        .filter(|f| f.number % 2 == 0)
+                        .map(|f| f.id.clone())
+                        .collect();
+                }
+                if ui.small_button("Izq").clicked() {
+                    let mid = (STAGE_W as f64) * 0.5;
+                    draft.fixture_ids = fixtures
+                        .iter()
+                        .filter(|f| fixture_stage_pos(f).x <= mid)
+                        .map(|f| f.id.clone())
+                        .collect();
+                }
+                if ui.small_button("Der").clicked() {
+                    let mid = (STAGE_W as f64) * 0.5;
+                    draft.fixture_ids = fixtures
+                        .iter()
+                        .filter(|f| fixture_stage_pos(f).x >= mid)
+                        .map(|f| f.id.clone())
+                        .collect();
+                }
+                if ui
+                    .add_enabled(
+                        !current_selection.is_empty(),
+                        egui::Button::new(egui::RichText::new("Reemplazar con sel.").size(10.0)),
+                    )
+                    .clicked()
+                {
+                    draft.fixture_ids = dedup_preserve_order(current_selection.to_vec());
+                }
+                if ui
+                    .add_enabled(
+                        !current_selection.is_empty(),
+                        egui::Button::new(egui::RichText::new("+ Sumar sel.").size(10.0)),
+                    )
+                    .clicked()
+                {
+                    for id in current_selection {
+                        if !draft.fixture_ids.contains(id) {
+                            draft.fixture_ids.push(id.clone());
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Two-column layout: Available fixtures (left) & Ordered group members (right)
+            ui.columns(2, |cols| {
+                cols[0].label(
+                    egui::RichText::new(format!("Focos parcheados ({})", fixtures.len()))
+                        .size(10.0)
+                        .strong()
+                        .color(MA_MUTED),
+                );
+                cols[0].add_space(2.0);
+                egui::Frame::new()
+                    .fill(MA_VOID)
+                    .stroke(Stroke::new(1.0_f32, MA_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(6))
+                    .show(&mut cols[0], |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("group_editor_avail_fix")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                if fixtures.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No hay focos en el patch.")
+                                            .size(10.0)
+                                            .color(MA_DIM),
+                                    );
+                                }
+                                for f in fixtures {
+                                    let mut checked = draft.fixture_ids.contains(&f.id);
+                                    let label = if let Some(ref z) = f.zone {
+                                        if !z.trim().is_empty() {
+                                            format!("#{} {} · {}", f.number, f.name, z)
+                                        } else {
+                                            format!("#{} {}", f.number, f.name)
+                                        }
+                                    } else {
+                                        format!("#{} {}", f.number, f.name)
+                                    };
+                                    if ui.checkbox(&mut checked, label).changed() {
+                                        if checked {
+                                            if !draft.fixture_ids.contains(&f.id) {
+                                                draft.fixture_ids.push(f.id.clone());
+                                            }
+                                        } else {
+                                            draft.fixture_ids.retain(|id| id != &f.id);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                // Keep only fixtures that still exist when previewing count
+                cols[1].label(
+                    egui::RichText::new(format!(
+                        "Orden de selección ({}) — afecta MAtricks/FX",
+                        draft.fixture_ids.len()
+                    ))
+                    .size(10.0)
+                    .strong()
+                    .color(MA_CYAN),
+                );
+                cols[1].add_space(2.0);
+                egui::Frame::new()
+                    .fill(MA_VOID)
+                    .stroke(Stroke::new(1.0_f32, MA_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(6))
+                    .show(&mut cols[1], |ui| {
+                        let mut move_req: Option<(usize, isize)> = None;
+                        let mut remove_idx: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("group_editor_member_fix")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                if draft.fixture_ids.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Grupo vacío. Marca focos a la izquierda.")
+                                            .size(10.0)
+                                            .color(MA_DIM),
+                                    );
+                                }
+                                let total = draft.fixture_ids.len();
+                                for (i, fid) in draft.fixture_ids.iter().enumerate() {
+                                    let label = fixtures
+                                        .iter()
+                                        .find(|f| &f.id == fid)
+                                        .map(|f| format!("{}. #{} {}", i + 1, f.number, f.name))
+                                        .unwrap_or_else(|| format!("{}. (foco eliminado)", i + 1));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.label(
+                                            egui::RichText::new(label).size(10.0).color(MA_TEXT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(egui::RichText::new("X").color(MA_RED))
+                                                    .on_hover_text("Quitar del grupo")
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(i);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        i + 1 < total,
+                                                        egui::Button::new(egui::RichText::new("↓").size(9.5)),
+                                                    )
+                                                    .on_hover_text("Bajar en el orden")
+                                                    .clicked()
+                                                {
+                                                    move_req = Some((i, 1));
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        i > 0,
+                                                        egui::Button::new(egui::RichText::new("↑").size(9.5)),
+                                                    )
+                                                    .on_hover_text("Subir en el orden")
+                                                    .clicked()
+                                                {
+                                                    move_req = Some((i, -1));
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                        if let Some((i, delta)) = move_req {
+                            let target = (i as isize + delta) as usize;
+                            if target < draft.fixture_ids.len() {
+                                draft.fixture_ids.swap(i, target);
+                            }
+                        }
+                        if let Some(ri) = remove_idx {
+                            draft.fixture_ids.remove(ri);
+                        }
+                    });
+            });
+
+            if let Some(ref err) = draft.error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(10.5).color(MA_RED));
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+
+            // Footer buttons
+            ui.horizontal(|ui| {
+                let save_label = if draft.editing_id.is_some() {
+                    "Guardar cambios"
+                } else {
+                    "Crear grupo"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(save_label).strong().color(Color32::BLACK),
+                        )
+                        .fill(MA_GREEN),
+                    )
+                    .clicked()
+                {
+                    should_save = true;
+                }
+                let edit_id_opt = draft.editing_id.clone();
+                if let Some(eid) = edit_id_opt {
+                    if ui.button("Duplicar").clicked() {
+                        duplicate_id = Some(eid.clone());
+                    }
+                    if draft.confirm_delete {
+                        let msg = if impact.total() > 0 {
+                            format!(
+                                "¿Borrar grupo + {} ref. ({} Layout, {} Timecode)?",
+                                impact.total(),
+                                impact.layout_tiles,
+                                impact.timecode_events
+                            )
+                        } else {
+                            "¿Seguro que deseas borrar este grupo?".to_string()
+                        };
+                        ui.label(egui::RichText::new(msg).size(9.5).color(MA_RED));
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Confirmar borrado")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(MA_RED),
+                            )
+                            .clicked()
+                        {
+                            delete_id = Some(eid);
+                        }
+                        if ui.button("No").clicked() {
+                            draft.confirm_delete = false;
+                        }
+                    } else if ui
+                        .button(egui::RichText::new("Eliminar").color(MA_RED))
+                        .clicked()
+                    {
+                        draft.confirm_delete = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancelar").clicked() {
+                        should_cancel = true;
+                    }
+                });
+            });
+        });
+
+    if should_save {
+        if let Ok((saved_id, is_new)) = ma3_tools.save_group_editor() {
+            if let Some(g) = ma3_tools.data.groups.iter().find(|g| g.id == saved_id) {
+                let valid = valid_group_fixture_ids(&g.fixture_ids, fixtures);
+                event = Some(GroupEditorEvent::Saved {
+                    name: g.name.clone(),
+                    fixture_ids: valid,
+                    is_new,
+                });
+            }
+        }
+    } else if let Some(did) = duplicate_id {
+        if let Some(new_id) = ma3_tools.duplicate_group(&did) {
+            let name = ma3_tools
+                .data
+                .groups
+                .iter()
+                .find(|g| g.id == new_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            ma3_tools.open_edit_group_editor(&new_id);
+            event = Some(GroupEditorEvent::Duplicated { name });
+        }
+    } else if let Some(del_id) = delete_id {
+        let name = ma3_tools
+            .data
+            .groups
+            .iter()
+            .find(|g| g.id == del_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let removed = ma3_tools.delete_group(&del_id);
+        event = Some(GroupEditorEvent::Deleted {
+            name,
+            removed_refs: removed.total(),
+        });
+    } else if !open || should_cancel {
+        ma3_tools.group_editor = None;
+    }
+
+    event
 }
 
 /// 2. grandMA3 Live Fixture Sheet
@@ -1676,29 +2402,74 @@ pub fn render_layout_view_module(
                 .width(68.0)
                 .selected_text(&ctx.ma3_tools.new_layout_kind)
                 .show_ui(ui, |ui| {
-                    for k in ["color", "cue-go", "cue-back", "blackout", "full", "off-fx"] {
+                    for k in ["color", "group", "cue-go", "cue-back", "blackout", "full", "off-fx"] {
                         ui.selectable_value(&mut ctx.ma3_tools.new_layout_kind, k.to_string(), k);
                     }
                 });
+            if ctx.ma3_tools.new_layout_kind == "group" {
+                let groups_snap = ctx.ma3_tools.data.groups.clone();
+                if !groups_snap.iter().any(|g| g.id == ctx.ma3_tools.new_layout_target) {
+                    if let Some(first) = groups_snap.first() {
+                        ctx.ma3_tools.new_layout_target = first.id.clone();
+                    }
+                }
+                let selected_grp_name = groups_snap
+                    .iter()
+                    .find(|g| g.id == ctx.ma3_tools.new_layout_target)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "Sin grupos".to_string());
+                egui::ComboBox::from_id_salt(format!("ws_layout_add_grp_{widget_id}"))
+                    .width(86.0)
+                    .selected_text(selected_grp_name)
+                    .show_ui(ui, |ui| {
+                        for g in &groups_snap {
+                            ui.selectable_value(
+                                &mut ctx.ma3_tools.new_layout_target,
+                                g.id.clone(),
+                                &g.name,
+                            );
+                        }
+                    });
+            }
             if ui.small_button("+ Tile").clicked() {
-                let lbl = if ctx.ma3_tools.new_layout_label.trim().is_empty() {
-                    ctx.ma3_tools.new_layout_kind.to_uppercase()
+                let target_group = if ctx.ma3_tools.new_layout_kind == "group" {
+                    ctx.ma3_tools
+                        .data
+                        .groups
+                        .iter()
+                        .find(|g| g.id == ctx.ma3_tools.new_layout_target)
+                        .cloned()
                 } else {
-                    ctx.ma3_tools.new_layout_label.trim().to_string()
+                    None
                 };
-                ctx.ma3_tools.data.layout_tiles.push(LayoutTile {
-                    id: format!("lt-{}", now_ms()),
-                    label: lbl,
-                    kind: ctx.ma3_tools.new_layout_kind.clone(),
-                    target_id: ctx.ma3_tools.new_layout_target.clone(),
-                    x: 0.42,
-                    y: 0.42,
-                    w: 0.14,
-                    h: 0.18,
-                    color_hex: ctx.ma3_tools.new_layout_color.clone(),
-                });
-                ctx.ma3_tools.new_layout_label.clear();
-                ctx.ma3_tools.dirty = true;
+                if ctx.ma3_tools.new_layout_kind == "group" && target_group.is_none() {
+                    // Nothing to attach yet until a custom group exists.
+                } else {
+                    let lbl = if !ctx.ma3_tools.new_layout_label.trim().is_empty() {
+                        ctx.ma3_tools.new_layout_label.trim().to_string()
+                    } else if let Some(ref g) = target_group {
+                        g.name.clone()
+                    } else {
+                        ctx.ma3_tools.new_layout_kind.to_uppercase()
+                    };
+                    let tile_color = target_group
+                        .as_ref()
+                        .map(|g| g.color_hex.clone())
+                        .unwrap_or_else(|| ctx.ma3_tools.new_layout_color.clone());
+                    ctx.ma3_tools.data.layout_tiles.push(LayoutTile {
+                        id: format!("lt-{}", now_ms()),
+                        label: lbl,
+                        kind: ctx.ma3_tools.new_layout_kind.clone(),
+                        target_id: ctx.ma3_tools.new_layout_target.clone(),
+                        x: 0.42,
+                        y: 0.42,
+                        w: 0.14,
+                        h: 0.18,
+                        color_hex: tile_color,
+                    });
+                    ctx.ma3_tools.new_layout_label.clear();
+                    ctx.ma3_tools.dirty = true;
+                }
             }
         } else {
             ui.label(egui::RichText::new("Focos + botones táctiles en un solo lienzo").size(9.0).color(MA_DIM));
@@ -1793,6 +2564,18 @@ pub fn render_layout_view_module(
                     let c = parse_hex_color(&tile.target_id, col);
                     Some(WorkspaceAction::ApplySwatchAll { r: c.r(), g: c.g(), b: c.b(), uv: 0 })
                 }
+                "group" => ctx
+                    .ma3_tools
+                    .data
+                    .groups
+                    .iter()
+                    .find(|g| g.id == tile.target_id)
+                    .map(|g| {
+                        WorkspaceAction::SelectFixtures(valid_group_fixture_ids(
+                            &g.fixture_ids,
+                            ctx.fixtures,
+                        ))
+                    }),
                 "scene" => Some(WorkspaceAction::Scene(SceneViewAction::TriggerScene(tile.target_id.clone()))),
                 "macro" => Some(WorkspaceAction::RunMacro(tile.target_id.clone())),
                 "cue-go" => Some(WorkspaceAction::CueActiveTransport("go".to_string())),
@@ -1871,32 +2654,72 @@ pub fn render_timecode_module(
             .width(68.0)
             .selected_text(&ctx.ma3_tools.new_tc_kind)
             .show_ui(ui, |ui| {
-                for k in ["cue-go", "cue-back", "cue-off", "blackout", "off-fx", "macro", "scene"] {
+                for k in ["cue-go", "cue-back", "cue-off", "blackout", "off-fx", "macro", "scene", "group"] {
                     ui.selectable_value(&mut ctx.ma3_tools.new_tc_kind, k.to_string(), k);
                 }
             });
+        if ctx.ma3_tools.new_tc_kind == "group" {
+            let groups_snap = ctx.ma3_tools.data.groups.clone();
+            if !groups_snap.iter().any(|g| g.id == ctx.ma3_tools.new_tc_target) {
+                if let Some(first) = groups_snap.first() {
+                    ctx.ma3_tools.new_tc_target = first.id.clone();
+                }
+            }
+            let sel_name = groups_snap
+                .iter()
+                .find(|g| g.id == ctx.ma3_tools.new_tc_target)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "Grupo".to_string());
+            egui::ComboBox::from_id_salt(format!("ws_tc_add_grp_{widget_id}"))
+                .width(74.0)
+                .selected_text(sel_name)
+                .show_ui(ui, |ui| {
+                    for g in &groups_snap {
+                        ui.selectable_value(
+                            &mut ctx.ma3_tools.new_tc_target,
+                            g.id.clone(),
+                            &g.name,
+                        );
+                    }
+                });
+        }
         if ui.small_button("+ Cue").clicked() {
-            let lbl = if ctx.ma3_tools.new_tc_label.trim().is_empty() {
-                ctx.ma3_tools.new_tc_kind.to_uppercase()
-            } else {
-                ctx.ma3_tools.new_tc_label.trim().to_string()
-            };
             let target = match ctx.ma3_tools.new_tc_kind.as_str() {
                 "scene" => ctx.active_scene_id.unwrap_or("").to_string(),
                 "macro" => ctx.ma3_tools.data.macros.first().map(|m| m.id.clone()).unwrap_or_default(),
+                "group" => ctx.ma3_tools.new_tc_target.clone(),
                 _ => String::new(),
             };
-            ctx.ma3_tools.data.timecode_events.push(TimecodeEvent {
-                id: format!("tc-{}", now_ms()),
-                time_ms: ctx.ma3_tools.tc_pos_ms,
-                label: lbl,
-                action_kind: ctx.ma3_tools.new_tc_kind.clone(),
-                target_id: target,
-                fired: false,
-            });
-            ctx.ma3_tools.data.timecode_events.sort_by_key(|e| e.time_ms);
-            ctx.ma3_tools.new_tc_label.clear();
-            ctx.ma3_tools.dirty = true;
+            if ctx.ma3_tools.new_tc_kind == "group"
+                && !ctx.ma3_tools.data.groups.iter().any(|g| g.id == target)
+            {
+                // Skip creating an orphaned group event when no group is selected.
+            } else {
+                let lbl = if !ctx.ma3_tools.new_tc_label.trim().is_empty() {
+                    ctx.ma3_tools.new_tc_label.trim().to_string()
+                } else if ctx.ma3_tools.new_tc_kind == "group" {
+                    ctx.ma3_tools
+                        .data
+                        .groups
+                        .iter()
+                        .find(|g| g.id == target)
+                        .map(|g| format!("Grupo: {}", g.name))
+                        .unwrap_or_else(|| "GROUP".to_string())
+                } else {
+                    ctx.ma3_tools.new_tc_kind.to_uppercase()
+                };
+                ctx.ma3_tools.data.timecode_events.push(TimecodeEvent {
+                    id: format!("tc-{}", now_ms()),
+                    time_ms: ctx.ma3_tools.tc_pos_ms,
+                    label: lbl,
+                    action_kind: ctx.ma3_tools.new_tc_kind.clone(),
+                    target_id: target,
+                    fired: false,
+                });
+                ctx.ma3_tools.data.timecode_events.sort_by_key(|e| e.time_ms);
+                ctx.ma3_tools.new_tc_label.clear();
+                ctx.ma3_tools.dirty = true;
+            }
         }
     });
 
@@ -1944,6 +2767,7 @@ fn infer_tc_col(kind: &str) -> Color32 {
         "blackout" | "cue-off" => MA_RED,
         "macro" => MA_PINK,
         "scene" => MA_YELLOW,
+        "group" => MA_CYAN,
         "off-fx" => MA_PURPLE,
         _ => MA_CYAN,
     }

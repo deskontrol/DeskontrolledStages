@@ -12,6 +12,7 @@ use crate::ui::brand::{draw_ds_inline_wordmark, draw_neon_brand_line, load_windo
 use crate::ui::cues_view::{show_cues_view, CuesAction};
 use crate::ui::fader_dock::{show_ws_fader_dock, FaderDockAction, FaderDockState};
 use crate::ui::fx_view::{show_fx_view, FxAction};
+use crate::ui::ma3_extra_modules::{render_group_editor_modal, GroupEditorEvent};
 use crate::ui::ma3_tools::{
     compute_auto_groups, parse_ma3_command, CliCommand, Ma3ToolsState, MacroStep, FADER_PAGE_COUNT,
 };
@@ -602,6 +603,22 @@ impl eframe::App for EscenaDmxApp {
                         self.handle_scene_action(SceneViewAction::TriggerScene(ev.target_id));
                     }
                 }
+                "group" => {
+                    if let Some(g) = self.ma3_tools.data.groups.iter().find(|g| g.id == ev.target_id)
+                    {
+                        let valid: Vec<String> = g
+                            .fixture_ids
+                            .iter()
+                            .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                            .cloned()
+                            .collect();
+                        if !valid.is_empty() {
+                            self.selected_fixture_id = valid.first().cloned();
+                            self.selection_anchor_id = valid.first().cloned();
+                            self.selected_fixture_ids = valid;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1109,6 +1126,7 @@ impl eframe::App for EscenaDmxApp {
                     if let Some(act) = show_manual_view(
                         ui,
                         &fixtures,
+                        &self.ma3_tools.data.groups,
                         &blended_values,
                         &library,
                         &mut self.selected_fixture_id,
@@ -1200,6 +1218,14 @@ impl eframe::App for EscenaDmxApp {
                                     preselected
                                 };
                                 self.save_scene_modal = true;
+                            }
+                            ManualAction::OpenGroupEditor(gid_opt) => {
+                                if let Some(gid) = gid_opt {
+                                    self.ma3_tools.open_edit_group_editor(&gid);
+                                } else {
+                                    let initial = self.selected_fixture_ids.clone();
+                                    self.ma3_tools.open_new_group_editor(initial);
+                                }
                             }
                         }
                     }
@@ -1650,6 +1676,44 @@ impl eframe::App for EscenaDmxApp {
                 self.edit_scene_id = None;
             }
         }
+
+        if let Some(ev) = render_group_editor_modal(
+            ctx,
+            &mut self.ma3_tools,
+            &fixtures,
+            &self.selected_fixture_ids,
+        ) {
+            match ev {
+                GroupEditorEvent::Saved {
+                    name,
+                    fixture_ids,
+                    is_new,
+                } => {
+                    if !fixture_ids.is_empty() {
+                        self.selected_fixture_id = fixture_ids.first().cloned();
+                        self.selection_anchor_id = fixture_ids.first().cloned();
+                        self.selected_fixture_ids = fixture_ids;
+                    }
+                    let msg = if is_new {
+                        format!("Grupo creado: {name}")
+                    } else {
+                        format!("Grupo actualizado: {name}")
+                    };
+                    self.set_toast(msg, MA_GREEN);
+                }
+                GroupEditorEvent::Duplicated { name } => {
+                    self.set_toast(format!("Grupo duplicado: {name}"), MA_CYAN);
+                }
+                GroupEditorEvent::Deleted { name, removed_refs } => {
+                    let msg = if removed_refs > 0 {
+                        format!("Grupo eliminado: {name} ({removed_refs} ref. limpiadas)")
+                    } else {
+                        format!("Grupo eliminado: {name}")
+                    };
+                    self.set_toast(msg, MA_MUTED);
+                }
+            }
+        }
     }
 }
 
@@ -2001,6 +2065,11 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::DeleteFixture(id) => {
+                self.selected_fixture_ids.retain(|fid| fid != &id);
+                if self.selected_fixture_id.as_deref() == Some(id.as_str()) {
+                    self.selected_fixture_id = self.selected_fixture_ids.first().cloned();
+                }
+                self.ma3_tools.remove_fixture_from_groups(&id);
                 self.rt.spawn(async move {
                     let mut list = st.shared.read().await.fixtures.clone().unwrap_or_default();
                     list.retain(|f| f.id != id);
@@ -2555,7 +2624,13 @@ impl EscenaDmxApp {
                     .map(|(_, n, ids)| (n, ids))
                     .collect();
                 for g in &self.ma3_tools.data.groups {
-                    all_groups.push((g.name.clone(), g.fixture_ids.clone()));
+                    let valid: Vec<String> = g
+                        .fixture_ids
+                        .iter()
+                        .filter(|fid| fixtures.iter().any(|f| &f.id == *fid))
+                        .cloned()
+                        .collect();
+                    all_groups.push((g.name.clone(), valid));
                 }
                 if let Some((name, ids)) = all_groups.get(idx) {
                     self.selected_fixture_id = ids.first().cloned();
@@ -2854,6 +2929,7 @@ impl EscenaDmxApp {
                 if self.selected_fixture_id.as_deref() == Some(id.as_str()) {
                     self.selected_fixture_id = self.selected_fixture_ids.first().cloned();
                 }
+                self.ma3_tools.remove_fixture_from_groups(&id);
                 self.rt.spawn(async move {
                     let mut list = st.shared.read().await.fixtures.clone().unwrap_or_default();
                     list.retain(|f| f.id != id);

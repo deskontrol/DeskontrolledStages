@@ -5,12 +5,74 @@ use std::path::Path;
 
 pub const FADER_PAGE_COUNT: usize = 4;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const GROUP_COLOR_PALETTE: &[(&str, &str)] = &[
+    ("Cyan", "#00E5FF"),
+    ("Amarillo", "#FACC15"),
+    ("Verde", "#22C55E"),
+    ("Ámbar", "#F59E0B"),
+    ("Naranja", "#F97316"),
+    ("Rojo", "#EF4444"),
+    ("Magenta", "#EC4899"),
+    ("Violeta", "#A855F7"),
+    ("Azul", "#3B82F6"),
+    ("Blanco", "#E2E8F0"),
+];
+
+pub fn default_group_color() -> String {
+    "#00E5FF".to_string()
+}
+
+pub fn default_group_master() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FixtureGroup {
     pub id: String,
     pub name: String,
     pub fixture_ids: Vec<String>,
+    #[serde(default = "default_group_color")]
+    pub color_hex: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_group_master")]
+    pub master_pct: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupEditorDraft {
+    /// `None` when creating a new custom group, `Some(id)` when editing an existing group.
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub color_hex: String,
+    pub fixture_ids: Vec<String>,
+    pub master_pct: u8,
+    pub confirm_delete: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupDeleteImpact {
+    pub layout_tiles: usize,
+    pub timecode_events: usize,
+}
+
+impl GroupDeleteImpact {
+    pub fn total(&self) -> usize {
+        self.layout_tiles + self.timecode_events
+    }
+}
+
+pub fn dedup_preserve_order(ids: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +243,9 @@ pub struct Ma3ToolsState {
     pub xy_aim: (f32, f32),
     // Form drafts
     pub new_group_name: String,
+    pub active_custom_group_id: Option<String>,
+    pub group_editor: Option<GroupEditorDraft>,
+    pub pending_delete_group_id: Option<String>,
     pub new_pos_name: String,
     pub new_macro_name: String,
     pub new_tc_label: String,
@@ -229,6 +294,9 @@ impl Default for Ma3ToolsState {
             layout_drag_offset: (0.0, 0.0),
             xy_aim: (0.5, 0.72),
             new_group_name: String::new(),
+            active_custom_group_id: None,
+            group_editor: None,
+            pending_delete_group_id: None,
             new_pos_name: String::new(),
             new_macro_name: String::new(),
             new_tc_label: String::new(),
@@ -328,6 +396,281 @@ impl Ma3ToolsState {
 
     pub fn needs_fast_repaint(&self) -> bool {
         self.stopwatch_running || self.countdown_running || self.tc_playing
+    }
+
+    /// Generates a unique custom group ID even if two groups are created within the same ms.
+    pub fn next_group_id(&self) -> String {
+        let base = format!("grp-{}", now_ms());
+        if !self.data.groups.iter().any(|g| g.id == base) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !self.data.groups.iter().any(|g| g.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn open_new_group_editor(&mut self, initial_ids: Vec<String>) {
+        let palette_idx = self.data.groups.len() % GROUP_COLOR_PALETTE.len();
+        let default_color = GROUP_COLOR_PALETTE[palette_idx].1.to_string();
+        self.group_editor = Some(GroupEditorDraft {
+            editing_id: None,
+            name: self.new_group_name.trim().to_string(),
+            description: String::new(),
+            color_hex: default_color,
+            fixture_ids: dedup_preserve_order(initial_ids),
+            master_pct: 100,
+            confirm_delete: false,
+            error: None,
+        });
+        self.pending_delete_group_id = None;
+    }
+
+    pub fn open_edit_group_editor(&mut self, id: &str) -> bool {
+        if let Some(g) = self.data.groups.iter().find(|g| g.id == id) {
+            self.group_editor = Some(GroupEditorDraft {
+                editing_id: Some(g.id.clone()),
+                name: g.name.clone(),
+                description: g.description.clone(),
+                color_hex: g.color_hex.clone(),
+                fixture_ids: g.fixture_ids.clone(),
+                master_pct: g.master_pct.min(100),
+                confirm_delete: false,
+                error: None,
+            });
+            self.pending_delete_group_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clone_to_group_editor(&mut self, name: &str, fixture_ids: Vec<String>, color_hex: &str) {
+        self.group_editor = Some(GroupEditorDraft {
+            editing_id: None,
+            name: name.to_string(),
+            description: String::new(),
+            color_hex: color_hex.to_string(),
+            fixture_ids: dedup_preserve_order(fixture_ids),
+            master_pct: 100,
+            confirm_delete: false,
+            error: None,
+        });
+        self.pending_delete_group_id = None;
+    }
+
+    /// Saves the active `group_editor` draft. Returns `(group_id, is_new)` on success.
+    pub fn save_group_editor(&mut self) -> Result<(String, bool), String> {
+        let draft = match self.group_editor.as_ref() {
+            Some(d) => d.clone(),
+            None => return Err("No hay ningún editor de grupo abierto.".to_string()),
+        };
+        let trimmed_name = draft.name.trim().to_string();
+        if trimmed_name.is_empty() {
+            if let Some(ref mut d) = self.group_editor {
+                d.error = Some("El nombre del grupo es obligatorio.".to_string());
+            }
+            return Err("El nombre del grupo es obligatorio.".to_string());
+        }
+        let clean_ids = dedup_preserve_order(draft.fixture_ids);
+        let clean_desc = draft.description.trim().to_string();
+        let clean_color = if draft.color_hex.trim().is_empty() {
+            default_group_color()
+        } else {
+            draft.color_hex.trim().to_string()
+        };
+        let master = draft.master_pct.min(100);
+
+        let result = if let Some(edit_id) = draft.editing_id {
+            if let Some(existing) = self.data.groups.iter_mut().find(|g| g.id == edit_id) {
+                existing.name = trimmed_name;
+                existing.description = clean_desc;
+                existing.color_hex = clean_color;
+                existing.fixture_ids = clean_ids;
+                existing.master_pct = master;
+                self.dirty = true;
+                (edit_id, false)
+            } else {
+                let new_id = self.next_group_id();
+                self.data.groups.push(FixtureGroup {
+                    id: new_id.clone(),
+                    name: trimmed_name,
+                    fixture_ids: clean_ids,
+                    color_hex: clean_color,
+                    description: clean_desc,
+                    master_pct: master,
+                });
+                self.dirty = true;
+                (new_id, true)
+            }
+        } else {
+            let new_id = self.next_group_id();
+            self.data.groups.push(FixtureGroup {
+                id: new_id.clone(),
+                name: trimmed_name,
+                fixture_ids: clean_ids,
+                color_hex: clean_color,
+                description: clean_desc,
+                master_pct: master,
+            });
+            self.new_group_name.clear();
+            self.dirty = true;
+            (new_id, true)
+        };
+
+        self.group_editor = None;
+        Ok(result)
+    }
+
+    pub fn group_delete_impact(&self, id: &str) -> GroupDeleteImpact {
+        let layout_tiles = self
+            .data
+            .layout_tiles
+            .iter()
+            .filter(|t| t.kind == "group" && t.target_id == id)
+            .count();
+        let timecode_events = self
+            .data
+            .timecode_events
+            .iter()
+            .filter(|e| e.action_kind == "group" && e.target_id == id)
+            .count();
+        GroupDeleteImpact {
+            layout_tiles,
+            timecode_events,
+        }
+    }
+
+    /// Deletes a custom group and cascades removal of referencing Layout tiles and Timecode events.
+    pub fn delete_group(&mut self, id: &str) -> GroupDeleteImpact {
+        let before_groups = self.data.groups.len();
+        self.data.groups.retain(|g| g.id != id);
+        let removed_group = self.data.groups.len() != before_groups;
+
+        let before_tiles = self.data.layout_tiles.len();
+        self.data
+            .layout_tiles
+            .retain(|t| !(t.kind == "group" && t.target_id == id));
+        let layout_tiles = before_tiles - self.data.layout_tiles.len();
+
+        let before_tc = self.data.timecode_events.len();
+        self.data
+            .timecode_events
+            .retain(|e| !(e.action_kind == "group" && e.target_id == id));
+        let timecode_events = before_tc - self.data.timecode_events.len();
+
+        if self
+            .group_editor
+            .as_ref()
+            .and_then(|d| d.editing_id.as_deref())
+            == Some(id)
+        {
+            self.group_editor = None;
+        }
+        if self.pending_delete_group_id.as_deref() == Some(id) {
+            self.pending_delete_group_id = None;
+        }
+        if self.active_custom_group_id.as_deref() == Some(id) {
+            self.active_custom_group_id = None;
+        }
+        if self.new_layout_target == id {
+            self.new_layout_target.clear();
+        }
+        if self.new_tc_target == id {
+            self.new_tc_target.clear();
+        }
+
+        if removed_group || layout_tiles > 0 || timecode_events > 0 {
+            self.dirty = true;
+        }
+        GroupDeleteImpact {
+            layout_tiles,
+            timecode_events,
+        }
+    }
+
+    /// Strips a deleted fixture ID from every custom group and any open group editor draft.
+    pub fn remove_fixture_from_groups(&mut self, fixture_id: &str) -> usize {
+        let mut affected_groups = 0usize;
+        for g in &mut self.data.groups {
+            let before = g.fixture_ids.len();
+            g.fixture_ids.retain(|id| id != fixture_id);
+            if g.fixture_ids.len() != before {
+                affected_groups += 1;
+            }
+        }
+        if let Some(ref mut draft) = self.group_editor {
+            draft.fixture_ids.retain(|id| id != fixture_id);
+        }
+        if affected_groups > 0 {
+            self.dirty = true;
+        }
+        affected_groups
+    }
+
+    pub fn move_group(&mut self, id: &str, delta: isize) -> bool {
+        let Some(pos) = self.data.groups.iter().position(|g| g.id == id) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= self.data.groups.len() as isize {
+            return false;
+        }
+        let target = target as usize;
+        if target == pos {
+            return false;
+        }
+        self.data.groups.swap(pos, target);
+        self.dirty = true;
+        true
+    }
+
+    pub fn duplicate_group(&mut self, id: &str) -> Option<String> {
+        let pos = self.data.groups.iter().position(|g| g.id == id)?;
+        let src = self.data.groups[pos].clone();
+        let new_id = self.next_group_id();
+        let copy = FixtureGroup {
+            id: new_id.clone(),
+            name: format!("{} (copia)", src.name),
+            fixture_ids: src.fixture_ids,
+            color_hex: src.color_hex,
+            description: src.description,
+            master_pct: src.master_pct,
+        };
+        self.data.groups.insert(pos + 1, copy);
+        self.dirty = true;
+        Some(new_id)
+    }
+
+    pub fn overwrite_group_fixtures(&mut self, id: &str, ids: Vec<String>) -> bool {
+        if let Some(g) = self.data.groups.iter_mut().find(|g| g.id == id) {
+            g.fixture_ids = dedup_preserve_order(ids);
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn merge_group_fixtures(&mut self, id: &str, ids: Vec<String>) -> usize {
+        let Some(g) = self.data.groups.iter_mut().find(|g| g.id == id) else {
+            return 0;
+        };
+        let mut added = 0usize;
+        for fid in ids {
+            if !g.fixture_ids.contains(&fid) {
+                g.fixture_ids.push(fid);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.dirty = true;
+        }
+        added
     }
 }
 
@@ -832,5 +1175,88 @@ mod tests {
     fn clock_formats_correctly() {
         assert_eq!(format_mmss_d(65_400), "01:05.4");
         assert_eq!(format_wall_clock(0, 2), "02:00:00");
+    }
+
+    #[test]
+    fn fixture_group_deserializes_legacy_json() {
+        let raw = r#"{"id":"grp-1","name":"Front","fixtureIds":["f1","f2"]}"#;
+        let g: FixtureGroup = serde_json::from_str(raw).unwrap();
+        assert_eq!(g.id, "grp-1");
+        assert_eq!(g.name, "Front");
+        assert_eq!(g.fixture_ids, vec!["f1", "f2"]);
+        assert_eq!(g.color_hex, "#00E5FF");
+        assert_eq!(g.description, "");
+        assert_eq!(g.master_pct, 100);
+    }
+
+    #[test]
+    fn group_crud_duplicate_move_and_merge() {
+        let mut st = Ma3ToolsState::default();
+        st.open_new_group_editor(vec!["f1".into(), "f2".into(), "f1".into()]);
+        st.group_editor.as_mut().unwrap().name = " Wash Front ".into();
+        let (gid, is_new) = st.save_group_editor().unwrap();
+        assert!(is_new);
+        assert_eq!(st.data.groups.len(), 1);
+        assert_eq!(st.data.groups[0].name, "Wash Front");
+        assert_eq!(st.data.groups[0].fixture_ids, vec!["f1", "f2"]);
+
+        let dup_id = st.duplicate_group(&gid).unwrap();
+        assert_eq!(st.data.groups.len(), 2);
+        assert_eq!(st.data.groups[1].name, "Wash Front (copia)");
+        assert!(st.move_group(&dup_id, -1));
+        assert_eq!(st.data.groups[0].id, dup_id);
+
+        assert_eq!(st.merge_group_fixtures(&gid, vec!["f2".into(), "f3".into()]), 1);
+        let orig = st.data.groups.iter().find(|g| g.id == gid).unwrap();
+        assert_eq!(orig.fixture_ids, vec!["f1", "f2", "f3"]);
+
+        assert!(st.overwrite_group_fixtures(&gid, vec!["f4".into()]));
+        let orig = st.data.groups.iter().find(|g| g.id == gid).unwrap();
+        assert_eq!(orig.fixture_ids, vec!["f4"]);
+    }
+
+    #[test]
+    fn delete_group_and_fixture_cascade() {
+        let mut st = Ma3ToolsState::default();
+        st.data.groups.push(FixtureGroup {
+            id: "grp-a".into(),
+            name: "Spots".into(),
+            fixture_ids: vec!["f1".into(), "f2".into()],
+            color_hex: "#FACC15".into(),
+            description: String::new(),
+            master_pct: 85,
+        });
+        st.data.layout_tiles.push(LayoutTile {
+            id: "lt-grp".into(),
+            label: "Spots".into(),
+            kind: "group".into(),
+            target_id: "grp-a".into(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.1,
+            h: 0.1,
+            color_hex: "#FACC15".into(),
+        });
+        st.data.timecode_events.push(TimecodeEvent {
+            id: "tc-grp".into(),
+            time_ms: 5000,
+            label: "Select Spots".into(),
+            action_kind: "group".into(),
+            target_id: "grp-a".into(),
+            fired: false,
+        });
+
+        assert_eq!(st.remove_fixture_from_groups("f1"), 1);
+        assert_eq!(st.data.groups[0].fixture_ids, vec!["f2"]);
+
+        let impact = st.group_delete_impact("grp-a");
+        assert_eq!(impact.layout_tiles, 1);
+        assert_eq!(impact.timecode_events, 1);
+
+        let removed = st.delete_group("grp-a");
+        assert_eq!(removed.total(), 2);
+        assert!(st.data.groups.is_empty());
+        assert!(!st.data.layout_tiles.iter().any(|t| t.id == "lt-grp"));
+        assert!(!st.data.timecode_events.iter().any(|e| e.id == "tc-grp"));
     }
 }
