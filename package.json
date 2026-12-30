@@ -1,0 +1,12 @@
+{
+  "name": "escenadmx-rust-preview",
+  "private": true,
+  "type": "module",
+  "description": "Minimal preview server for the Rust + egui EscenaDMX desktop console workspace.",
+  "scripts": {
+    "dev": "node preview-server.mjs",
+    "start": "node preview-server.mjs",
+    "build": "node --check preview-server.mjs",
+    "lint": "node --check preview-server.mjs"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix EscenaDMX",
+  "description": "Controlador táctil Art-Net DMX para 4 focos PAR LED de teatro con escenas, atajos de teclado, ajuste manual individual y controles master.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

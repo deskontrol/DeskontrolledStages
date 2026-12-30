@@ -1,0 +1,14 @@
+pub mod app;
+pub mod brand;
+pub mod cues_view;
+pub mod fader_dock;
+pub mod fx_view;
+pub mod manual_view;
+pub mod scenes_view;
+pub mod settings_view;
+pub mod stage_plot;
+pub mod theme;
+pub mod widgets;
+pub mod workspace_grid;
+pub mod workspace_modules;
+pub mod workspace_view;
