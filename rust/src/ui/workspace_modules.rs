@@ -1154,10 +1154,8 @@ fn render_scenes_tiles_module(
                             if is_hot { glow_col } else { Color32::from_rgb(0x47, 0x55, 0x69) },
                         );
 
-                        if resp
-                            .on_hover_text(format!("{}\n{}", sc.name, sc.subtitle))
-                            .clicked()
-                        {
+                        let resp = resp.on_hover_text(format!("{}\n{}", sc.name, sc.subtitle));
+                        if resp.clicked() {
                             *action = Some(WorkspaceAction::Scene(SceneViewAction::TriggerScene(sc.id.clone())));
                         } else if resp.secondary_clicked() {
                             *action = Some(WorkspaceAction::Scene(SceneViewAction::SceneFaderLive {
