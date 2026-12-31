@@ -1,6 +1,6 @@
 use crate::midi_map::{parse_raw_midi, IncomingMidiMsg, MidiMsgKind};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 pub struct MidiEngine {
     pub in_ports: Vec<String>,
@@ -12,6 +12,7 @@ pub struct MidiEngine {
     conn_out: Option<MidiOutputConnection>,
     tx: mpsc::Sender<IncomingMidiMsg>,
     rx: mpsc::Receiver<IncomingMidiMsg>,
+    ui_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for MidiEngine {
@@ -33,9 +34,14 @@ impl MidiEngine {
             conn_out: None,
             tx,
             rx,
+            ui_waker: None,
         };
         engine.refresh_ports();
         engine
+    }
+
+    pub fn set_ui_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.ui_waker = Some(waker);
     }
 
     pub fn refresh_ports(&mut self) {
@@ -92,6 +98,7 @@ impl MidiEngine {
             return Err(msg);
         };
         let tx = self.tx.clone();
+        let waker = self.ui_waker.clone();
         let conn = midi_in
             .connect(
                 &port,
@@ -99,6 +106,9 @@ impl MidiEngine {
                 move |_stamp, bytes, _| {
                     if let Some(msg) = parse_raw_midi(bytes) {
                         let _ = tx.send(msg);
+                        if let Some(ref wake) = waker {
+                            wake();
+                        }
                     }
                 },
                 (),

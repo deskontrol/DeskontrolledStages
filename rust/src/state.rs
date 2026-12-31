@@ -5,8 +5,9 @@ use crate::defaults::{
 };
 use crate::dmx::{
     build_artdmx_packet, build_dmx_universe, get_available_interfaces, get_lan_urls,
-    is_valid_ipv4, is_valid_port, is_valid_universe, DMX_UNIVERSE_SIZE,
+    is_valid_ipv4, is_valid_port, is_valid_universe, lerp_values_map, DMX_UNIVERSE_SIZE,
 };
+use crate::types::NetworkInterfaceInfo;
 use crate::types::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -45,14 +46,23 @@ pub struct ArtNetRuntime {
     pub socket: Option<Arc<UdpSocket>>,
 }
 
-/// Non-persistent raw DMX override used by the F8 DMX Channel Tester.
-/// Kept separate from `artnet.dmx_buffer` and `artnet.config.universe` so exiting
-/// test mode restores the live show output immediately without altering project state.
+/// Non-persistent raw DMX override & sweep state used by the F8 DMX Channel Tester.
+/// Driven by the background Tokio 30 Hz loop so sweeps continue seamlessly even when
+/// the window is unfocused or minimized.
 #[derive(Debug, Clone)]
 pub struct DmxTestOverride {
     pub active: bool,
     pub universe: u16,
     pub channels: [u8; DMX_UNIVERSE_SIZE],
+    pub sweep_running: bool,
+    pub sweep_start_ch: u16,
+    pub sweep_end_ch: u16,
+    pub sweep_interval_ms: u32,
+    pub sweep_keep_previous: bool,
+    pub sweep_loop: bool,
+    pub sweep_current_ch: Option<u16>,
+    pub test_level: u8,
+    pub last_step_ms: i64,
 }
 
 impl Default for DmxTestOverride {
@@ -61,8 +71,78 @@ impl Default for DmxTestOverride {
             active: false,
             universe: 0,
             channels: [0u8; DMX_UNIVERSE_SIZE],
+            sweep_running: false,
+            sweep_start_ch: 1,
+            sweep_end_ch: 64,
+            sweep_interval_ms: 350,
+            sweep_keep_previous: false,
+            sweep_loop: true,
+            sweep_current_ch: None,
+            test_level: 255,
+            last_step_ms: 0,
         }
     }
+}
+
+impl DmxTestOverride {
+    pub fn normalized_sweep_range(&self) -> (u16, u16) {
+        let a = self.sweep_start_ch.clamp(1, DMX_UNIVERSE_SIZE as u16);
+        let b = self.sweep_end_ch.clamp(1, DMX_UNIVERSE_SIZE as u16);
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    pub fn tick_sweep(&mut self, now: i64) -> bool {
+        if !self.active || !self.sweep_running {
+            return false;
+        }
+        let interval = self.sweep_interval_ms.clamp(50, 10_000) as i64;
+        if now.saturating_sub(self.last_step_ms) < interval {
+            return false;
+        }
+        self.last_step_ms = now;
+        let (start, end) = self.normalized_sweep_range();
+        let prev_ch = self.sweep_current_ch;
+
+        let next_ch = match prev_ch {
+            Some(cur) if cur >= start && cur < end => cur + 1,
+            Some(cur) if cur >= end => {
+                if self.sweep_loop {
+                    if self.sweep_keep_previous {
+                        self.channels = [0u8; DMX_UNIVERSE_SIZE];
+                    }
+                    start
+                } else {
+                    self.sweep_running = false;
+                    return false;
+                }
+            }
+            _ => start,
+        };
+
+        if !self.sweep_keep_previous {
+            if let Some(prev) = prev_ch {
+                if prev >= 1 && prev <= DMX_UNIVERSE_SIZE as u16 && prev != next_ch {
+                    self.channels[(prev - 1) as usize] = 0;
+                }
+            }
+        }
+        self.channels[(next_ch - 1) as usize] = self.test_level.max(1);
+        self.sweep_current_ch = Some(next_ch);
+        true
+    }
+}
+
+/// Authoritative scene crossfade state stepped by the 30 Hz Tokio background loop.
+#[derive(Debug, Clone)]
+pub struct ActiveFadeState {
+    pub from: HashMap<String, FixtureValues>,
+    pub to: HashMap<String, FixtureValues>,
+    pub started_at: i64,
+    pub duration_ms: u32,
 }
 
 impl Default for ArtNetRuntime {
@@ -96,6 +176,9 @@ pub struct AppState {
     pub shared: RwLock<SharedConsoleState>,
     pub artnet: RwLock<ArtNetRuntime>,
     pub dmx_test: RwLock<DmxTestOverride>,
+    pub active_fade: std::sync::Mutex<Option<ActiveFadeState>>,
+    pub cached_net: std::sync::RwLock<(Vec<NetworkInterfaceInfo>, Vec<String>)>,
+    pub ui_waker: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub cue_runtime: RwLock<HashMap<String, CueRuntimeState>>,
     pub last_blended: RwLock<HashMap<String, FixtureValues>>,
     /// Live per-scene executor faders: scene_id -> (level_0_100, flash, activated_at_ms)
@@ -121,12 +204,22 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let initial_ifaces = get_available_interfaces();
+        let initial_urls: Vec<String> = initial_ifaces
+            .iter()
+            .filter(|i| !i.internal && i.address != "127.0.0.1")
+            .map(|i| format!("http://{}:{port}", i.address))
+            .collect();
+
         Arc::new(Self {
             port,
             base_dir,
             shared: RwLock::new(initial),
             artnet: RwLock::new(ArtNetRuntime::default()),
             dmx_test: RwLock::new(DmxTestOverride::default()),
+            active_fade: std::sync::Mutex::new(None),
+            cached_net: std::sync::RwLock::new((initial_ifaces, initial_urls)),
+            ui_waker: std::sync::Mutex::new(None),
             cue_runtime: RwLock::new(HashMap::new()),
             last_blended: RwLock::new(initial_blended),
             scene_faders: RwLock::new(HashMap::new()),
@@ -435,40 +528,174 @@ impl AppState {
         }
     }
 
-    pub async fn set_dmx_test_state(
-        &self,
-        active: bool,
-        universe: u16,
-        channels: [u8; DMX_UNIVERSE_SIZE],
-    ) {
-        let safe_uni = if is_valid_universe(universe) {
-            universe
+    /// Writes the DMX test override immediately without performing network I/O.
+    pub async fn store_dmx_test_override(&self, next: DmxTestOverride) {
+        let safe_uni = if is_valid_universe(next.universe) {
+            next.universe
+        } else {
+            self.artnet.read().await.config.universe
+        };
+        let mut t = self.dmx_test.write().await;
+        *t = DmxTestOverride {
+            universe: safe_uni,
+            ..next
+        };
+    }
+
+    pub fn wake_ui(&self) {
+        if let Ok(guard) = self.ui_waker.lock() {
+            if let Some(ref cb) = *guard {
+                cb();
+            }
+        }
+    }
+
+    pub fn set_ui_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.ui_waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    pub fn start_active_fade(&self, fade: ActiveFadeState) {
+        if let Ok(mut g) = self.active_fade.lock() {
+            *g = Some(fade);
+        }
+        self.wake_ui();
+    }
+
+    pub fn clear_active_fade(&self) {
+        if let Ok(mut g) = self.active_fade.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn has_active_fade(&self) -> bool {
+        self.active_fade
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Advances any active scene crossfade on the background Tokio thread so fades
+    /// finish smoothly even while the window is minimized or unfocused.
+    pub async fn tick_active_fade(&self, now: i64) -> bool {
+        let snapshot = {
+            let Ok(g) = self.active_fade.lock() else {
+                return false;
+            };
+            g.clone()
+        };
+        let Some(fade) = snapshot else {
+            return false;
+        };
+        let elapsed = (now - fade.started_at).max(0) as f64;
+        let t = (elapsed / fade.duration_ms.max(1) as f64).clamp(0.0, 1.0);
+        let done = t >= 1.0;
+
+        let fixtures = self.shared.read().await.fixtures.clone().unwrap_or_default();
+        let frame = if done {
+            fade.to
+        } else {
+            lerp_values_map(&fade.from, &fade.to, t, &fixtures)
+        };
+        let active_scene_id = {
+            let mut s = self.shared.write().await;
+            s.live_values = Some(frame.clone());
+            s.revision += 1;
+            s.active_scene_id.clone()
+        };
+        if !self.has_any_active_playback().await {
+            self.rebuild_and_send_dmx(Some(&frame)).await;
+        }
+        if done {
+            self.clear_active_fade();
+            self.schedule_persist();
+            self.broadcast_json(&serde_json::json!({
+                "type": "dmx:live",
+                "liveValues": frame,
+                "activeSceneId": active_scene_id,
+                "updatedBy": "desktop-fade",
+            }));
+        }
+        true
+    }
+
+    /// Advances the F8 DMX test sweep on the background Tokio thread.
+    pub async fn tick_dmx_test_sweep(&self, now: i64) -> bool {
+        let changed = {
+            let mut t = self.dmx_test.write().await;
+            t.tick_sweep(now)
+        };
+        if changed {
+            let _ = self.send_artdmx_frame().await;
+            self.wake_ui();
+        }
+        changed
+    }
+
+    pub async fn set_dmx_test_override(&self, next: DmxTestOverride) {
+        let safe_uni = if is_valid_universe(next.universe) {
+            next.universe
         } else {
             self.artnet.read().await.config.universe
         };
         {
             let mut t = self.dmx_test.write().await;
-            t.active = active;
-            t.universe = safe_uni;
-            t.channels = channels;
+            *t = DmxTestOverride {
+                universe: safe_uni,
+                ..next
+            };
         }
         let _ = self.send_artdmx_frame().await;
     }
 
+    /// Refreshes cached network interfaces off the async worker pool (never blocks UI frames).
+    pub async fn refresh_network_cache(&self) {
+        let port = self.port;
+        let res = tokio::task::spawn_blocking(move || {
+            let ifaces = get_available_interfaces();
+            let urls = get_lan_urls(port);
+            (ifaces, urls)
+        })
+        .await;
+        if let Ok((ifaces, urls)) = res {
+            if let Ok(mut g) = self.cached_net.write() {
+                *g = (ifaces, urls);
+            }
+        }
+    }
+
     pub async fn public_artnet_status(&self) -> ArtNetStatus {
-        let art = self.artnet.read().await;
+        let (config, bound_address, socket_ready, sequence, packets_sent, last_sent_at, last_error, last_mode) = {
+            let art = self.artnet.read().await;
+            (
+                art.config.clone(),
+                art.bound_address.clone(),
+                art.socket_ready,
+                art.sequence,
+                art.packets_sent,
+                art.last_sent_at,
+                art.last_error.clone(),
+                art.last_mode.clone(),
+            )
+        };
+        let (interfaces, lan_urls) = self
+            .cached_net
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         ArtNetStatus {
-            config: art.config.clone(),
-            bound_address: art.bound_address.clone(),
-            socket_ready: art.socket_ready,
-            sequence: art.sequence,
-            packets_sent: art.packets_sent,
-            last_sent_at: art.last_sent_at,
-            last_error: art.last_error.clone(),
-            last_mode: art.last_mode.clone(),
-            interfaces: get_available_interfaces(),
+            config,
+            bound_address,
+            socket_ready,
+            sequence,
+            packets_sent,
+            last_sent_at,
+            last_error,
+            last_mode,
+            interfaces,
             server_port: self.port,
-            lan_urls: get_lan_urls(self.port),
+            lan_urls,
             connected_clients: self.ws_clients.load(Ordering::Relaxed),
         }
     }

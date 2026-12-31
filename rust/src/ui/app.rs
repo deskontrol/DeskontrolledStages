@@ -1,4 +1,4 @@
-use crate::dmx::{get_available_interfaces, is_valid_ipv4, is_valid_port, is_valid_universe, lerp_values_map, DMX_UNIVERSE_SIZE};
+use crate::dmx::{get_available_interfaces, is_valid_ipv4, is_valid_port, is_valid_universe, DMX_UNIVERSE_SIZE};
 use crate::fx_engine::{fx_instance_from_preset, infer_wolfmix_rack, FxClockOptions};
 use crate::midi_engine::MidiEngine;
 use crate::midi_map::{
@@ -7,7 +7,8 @@ use crate::midi_map::{
 };
 use crate::mixer::trigger_cue_list_transport;
 use crate::state::{
-    build_template_project, is_safe_project_id, slugify_project_id, write_text_atomic, AppState,
+    build_template_project, is_safe_project_id, slugify_project_id, write_text_atomic,
+    ActiveFadeState, AppState,
 };
 use crate::types::{
     now_ms, FixtureConfig, FixtureValues, FxInstance, FxPreset, GdtfFixtureDefinition,
@@ -55,13 +56,6 @@ enum ConsoleTab {
     Settings,
     Midi,
     DmxTest,
-}
-
-struct ActiveFade {
-    from: HashMap<String, FixtureValues>,
-    to: HashMap<String, FixtureValues>,
-    started_at: i64,
-    duration_ms: u32,
 }
 
 enum GdtfUiEvent {
@@ -113,7 +107,8 @@ pub struct EscenaDmxApp {
     gdtf_tx: mpsc::Sender<GdtfUiEvent>,
     gdtf_rx: mpsc::Receiver<GdtfUiEvent>,
     tap_times_ms: Vec<i64>,
-    active_fade: Option<ActiveFade>,
+    was_focused: bool,
+    was_minimized: bool,
     projects_cache: Vec<ProjectSummary>,
     last_projects_refresh: i64,
     toast: Option<(String, Color32, i64)>,
@@ -156,6 +151,14 @@ impl EscenaDmxApp {
         let midi_path = state.state_file_path().with_file_name("midi-mappings.json");
         let midi_store = MidiStorePersisted::load_from_path(&midi_path);
         let mut midi_engine = MidiEngine::new();
+        // Register UI waker BEFORE auto-connecting MIDI so the live midir callback
+        // captures it and wakes egui immediately on incoming hardware messages.
+        let wctx = cc.egui_ctx.clone();
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wctx.request_repaint();
+        });
+        state.set_ui_waker(Arc::clone(&wake_cb));
+        midi_engine.set_ui_waker(wake_cb);
         // Auto-connect saved or hinted MIDI ports (e.g. APC40 Mk1 / Mk2) without failing startup.
         if let Some(ref saved_in) = midi_store.selected_in_port {
             let _ = midi_engine.connect_input(saved_in);
@@ -215,7 +218,8 @@ impl EscenaDmxApp {
             gdtf_tx,
             gdtf_rx,
             tap_times_ms: Vec::new(),
-            active_fade: None,
+            was_focused: true,
+            was_minimized: false,
             projects_cache,
             last_projects_refresh: now_ms(),
             toast: None,
@@ -291,7 +295,7 @@ impl EscenaDmxApp {
         }
 
         if fade_ms == 0 {
-            self.active_fade = None;
+            self.state.clear_active_fade();
             self.rt.spawn(async move {
                 let mut patch = empty_patch();
                 patch.live_values = Some(target);
@@ -299,7 +303,7 @@ impl EscenaDmxApp {
                 st.apply_state_patch(patch, Some("desktop".to_string())).await;
             });
         } else {
-            self.active_fade = Some(ActiveFade {
+            self.state.start_active_fade(ActiveFadeState {
                 from,
                 to: target,
                 started_at: now_ms(),
@@ -311,48 +315,6 @@ impl EscenaDmxApp {
                 s.active_scene_id = Some(sid);
                 s.revision += 1;
             });
-        }
-    }
-
-    fn step_scene_fade(&mut self) {
-        let Some(ref fade) = self.active_fade else {
-            return;
-        };
-        let elapsed = (now_ms() - fade.started_at).max(0) as f64;
-        let t = (elapsed / fade.duration_ms.max(1) as f64).clamp(0.0, 1.0);
-        let from = fade.from.clone();
-        let to = fade.to.clone();
-        let done = t >= 1.0;
-
-        let st = Arc::clone(&self.state);
-        self.rt.block_on(async {
-            let fixtures = st.shared.read().await.fixtures.clone().unwrap_or_default();
-            let frame = if done {
-                to
-            } else {
-                lerp_values_map(&from, &to, t, &fixtures)
-            };
-            {
-                let mut s = st.shared.write().await;
-                s.live_values = Some(frame.clone());
-                s.revision += 1;
-            }
-            if !st.has_any_active_playback().await {
-                st.rebuild_and_send_dmx(Some(&frame)).await;
-            }
-            if done {
-                st.schedule_persist();
-                st.broadcast_json(&serde_json::json!({
-                    "type": "dmx:live",
-                    "liveValues": frame,
-                    "activeSceneId": st.shared.read().await.active_scene_id,
-                    "updatedBy": "desktop-fade",
-                }));
-            }
-        });
-
-        if done {
-            self.active_fade = None;
         }
     }
 
@@ -515,7 +477,17 @@ impl eframe::App for EscenaDmxApp {
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.is_fullscreen = fs;
         }
-        self.step_scene_fade();
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if (self.was_minimized && !is_minimized) || (!self.was_focused && is_focused) {
+            ctx.request_repaint();
+            let st_net = Arc::clone(&self.state);
+            self.rt.spawn(async move {
+                st_net.refresh_network_cache().await;
+            });
+        }
+        self.was_minimized = is_minimized;
+        self.was_focused = is_focused;
 
         // Drain async gdtf-share.com events
         while let Ok(ev) = self.gdtf_rx.try_recv() {
@@ -570,19 +542,22 @@ impl eframe::App for EscenaDmxApp {
         }
 
         // Snapshot shared state quickly for this frame
-        let (shared, artnet_status, dmx_buffer, blended_values, has_playback, scene_faders) = self.rt.block_on(async {
+        let (shared, artnet_status, dmx_buffer, blended_values, has_playback, scene_faders, dmx_test_ov) = self.rt.block_on(async {
             let s = self.state.shared.read().await.clone();
             let art_buf = self.state.artnet.read().await.dmx_buffer;
             let status = self.state.public_artnet_status().await;
             let active_pb = self.state.has_any_active_playback().await;
             let sf = self.state.scene_faders.read().await.clone();
+            let dtx = self.state.dmx_test.read().await.clone();
             let vals = if active_pb {
                 self.state.last_blended.read().await.clone()
             } else {
                 s.live_values.clone().unwrap_or_default()
             };
-            (s, status, art_buf, vals, active_pb, sf)
+            (s, status, art_buf, vals, active_pb, sf, dtx)
         });
+        // Mirror live background F8 DMX test sweep state into UI before rendering
+        self.dmx_test_ui.sync_from_override(&dmx_test_ov);
 
         let fixtures = shared.fixtures.clone().unwrap_or_default();
         let library = shared.fixture_library.clone().unwrap_or_default();
@@ -608,15 +583,6 @@ impl eframe::App for EscenaDmxApp {
 
         // Advance stopwatch, countdown, and timecode clocks; dispatch fired timecode events
         let tc_fired = self.ma3_tools.tick(now_ms());
-        // Advance DMX channel test sweep (continues cleanly even when peeking at other tabs)
-        if self.dmx_test_ui.tick(now_ms()) {
-            let st = Arc::clone(&self.state);
-            let uni = self.dmx_test_ui.universe;
-            let chans = self.dmx_test_ui.channels;
-            self.rt.spawn(async move {
-                st.set_dmx_test_state(true, uni, chans).await;
-            });
-        }
         for ev in tc_fired {
             match ev.action_kind.as_str() {
                 "cue-go" => {
@@ -699,7 +665,11 @@ impl eframe::App for EscenaDmxApp {
                     .map(|v| v.iter().any(|i| i.enabled && i.level.unwrap_or(100.0) > 0.0))
                     .unwrap_or(false)
             });
-        if has_playback || self.active_fade.is_some() {
+        if is_minimized {
+            // Throttle UI repaints while minimized so WGL/DWM stays healthy while Tokio
+            // continues driving DMX, Art-Net, FX, scene fades, and test sweeps at 30 Hz.
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if has_playback || self.state.has_active_fade() {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if has_fx_scene_preview
             || self.ma3_tools.needs_fast_repaint()
@@ -869,7 +839,7 @@ impl eframe::App for EscenaDmxApp {
                                 .min_size(Vec2::new(64.0, 30.0));
                                 if ui.add(full_btn).on_hover_text("Todos los focos al 100% y quitar Blackout").clicked() {
                                     let st = Arc::clone(&self.state);
-                                    self.active_fade = None;
+                                    self.state.clear_active_fade();
                                     self.rt.spawn(async move {
                                         let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                                         let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -965,7 +935,7 @@ impl eframe::App for EscenaDmxApp {
                             }
                             if ui.add(egui::Button::new(egui::RichText::new("FULL ON").size(10.0).strong().color(MA_YELLOW)).fill(Color32::from_rgb(0x2A, 0x24, 0x16))).clicked() {
                                 let st = Arc::clone(&self.state);
-                                self.active_fade = None;
+                                self.state.clear_active_fade();
                                 self.rt.spawn(async move {
                                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                                     let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -1244,7 +1214,7 @@ impl eframe::App for EscenaDmxApp {
                         match act {
                             ManualAction::ApplyPatchSelected { ids, patch } => {
                                 if !ids.is_empty() && !patch.is_empty() {
-                                    self.active_fade = None;
+                                    self.state.clear_active_fade();
                                     self.rt.spawn(async move {
                                         let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                                         for id in ids {
@@ -1276,7 +1246,7 @@ impl eframe::App for EscenaDmxApp {
                             }
                             ManualAction::ApplySwatchSelected { ids, r, g, b, uv } => {
                                 if !ids.is_empty() {
-                                    self.active_fade = None;
+                                    self.state.clear_active_fade();
                                     self.rt.spawn(async move {
                                         let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                                         for id in ids {
@@ -1296,7 +1266,7 @@ impl eframe::App for EscenaDmxApp {
                                 }
                             }
                             ManualAction::SetAllDim(dim) => {
-                                self.active_fade = None;
+                                self.state.clear_active_fade();
                                 self.rt.spawn(async move {
                                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                                     let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -1543,22 +1513,22 @@ impl eframe::App for EscenaDmxApp {
                     ) {
                         let st = Arc::clone(&self.state);
                         match dact {
-                            DmxTestAction::ApplyTestOutput {
-                                active,
-                                universe,
-                                channels,
-                            } => {
+                            DmxTestAction::ApplyTestOutput(ov) => {
+                                self.rt.block_on(st.store_dmx_test_override(ov));
+                                let st_send = Arc::clone(&self.state);
                                 self.rt.spawn(async move {
-                                    st.set_dmx_test_state(active, universe, channels).await;
+                                    let _ = st_send.send_artdmx_frame().await;
                                 });
                             }
                             DmxTestAction::ExitTestMode => {
+                                self.rt.block_on(async {
+                                    let mut t = st.dmx_test.write().await;
+                                    t.active = false;
+                                    t.sweep_running = false;
+                                });
+                                let st_send = Arc::clone(&self.state);
                                 self.rt.spawn(async move {
-                                    {
-                                        let mut t = st.dmx_test.write().await;
-                                        t.active = false;
-                                    }
-                                    st.rebuild_and_send_dmx(None).await;
+                                    st_send.rebuild_and_send_dmx(None).await;
                                 });
                                 self.set_toast("Modo Test DMX desactivado — salida en directo restaurada", MA_CYAN);
                             }
@@ -2156,7 +2126,7 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::FullOnAll => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -2188,7 +2158,7 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::SetFixtureDim { fixture_id, dim } => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     lv.entry(fixture_id).or_insert_with(FixtureValues::off).dim = dim;
@@ -2198,7 +2168,7 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::ApplySwatchAll { r, g, b, uv } => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -2264,7 +2234,7 @@ impl EscenaDmxApp {
                 self.selected_fixture_ids = ids;
             }
             WorkspaceAction::PatchFixtureValues { fixture_ids, dim, rgb, shutter, raw_updates } => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     for fid in fixture_ids {
@@ -2294,7 +2264,7 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::SetFixtureDimMap(entries) => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     for (fid, d) in entries {
@@ -2306,7 +2276,7 @@ impl EscenaDmxApp {
                 });
             }
             WorkspaceAction::SetFixtureColorMap(entries) => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     for (fid, r, g, b, uv) in entries {
@@ -2428,12 +2398,12 @@ impl EscenaDmxApp {
                 } else {
                     self.ma3_tools.freeze_active = true;
                     self.ma3_tools.freeze_prev_bpm = global_bpm;
-                    self.active_fade = None;
+                    self.state.clear_active_fade();
                     self.set_toast("FREEZE activo", MA_CYAN);
                 }
             }
             WorkspaceAction::TriggerBump { id, label: _, dim, rgb, shutter } => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 let backup = self.rt.block_on(async {
                     st.shared.read().await.live_values.clone().unwrap_or_default()
                 });
@@ -2563,7 +2533,7 @@ impl EscenaDmxApp {
                     });
                 }
                 MacroStep::FullOn => {
-                    self.active_fade = None;
+                    self.state.clear_active_fade();
                     let s2 = Arc::clone(&st);
                     self.rt.spawn(async move {
                         let mut lv = s2.shared.read().await.live_values.clone().unwrap_or_default();
@@ -2607,7 +2577,7 @@ impl EscenaDmxApp {
                     });
                 }
                 MacroStep::Swatch { r, g, b, uv } => {
-                    self.active_fade = None;
+                    self.state.clear_active_fade();
                     let s2 = Arc::clone(&st);
                     self.rt.spawn(async move {
                         let mut lv = s2.shared.read().await.live_values.clone().unwrap_or_default();
@@ -2716,7 +2686,7 @@ impl EscenaDmxApp {
                 let ids = resolve_nums(target_nums);
                 let dim = ((pct as f32 / 100.0) * 255.0).round() as u8;
                 self.ma3_tools.log_cmd(format!("{} focos → Dim {pct}%", ids.len()), true);
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     for id in ids {
@@ -2730,7 +2700,7 @@ impl EscenaDmxApp {
             CliCommand::SetColor { target_nums, r, g, b, uv, label } => {
                 let ids = resolve_nums(target_nums);
                 self.ma3_tools.log_cmd(format!("{} focos → {label}", ids.len()), true);
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     for id in ids {
@@ -3174,7 +3144,7 @@ impl EscenaDmxApp {
             }
             MidiAction::FullOn => {
                 if is_trigger {
-                    self.active_fade = None;
+                    self.state.clear_active_fade();
                     self.rt.spawn(async move {
                         let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                         let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -3391,7 +3361,7 @@ impl EscenaDmxApp {
                         (255, 38, 52, 0),
                     ];
                     let (r, g, b, uv) = swatches[(*index).min(7)];
-                    self.active_fade = None;
+                    self.state.clear_active_fade();
                     self.rt.spawn(async move {
                         let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                         let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();
@@ -3552,7 +3522,7 @@ impl EscenaDmxApp {
                 });
             }
             FaderDockAction::FullOnAll => {
-                self.active_fade = None;
+                self.state.clear_active_fade();
                 self.rt.spawn(async move {
                     let mut lv = st.shared.read().await.live_values.clone().unwrap_or_default();
                     let fxs = st.shared.read().await.fixtures.clone().unwrap_or_default();

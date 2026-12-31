@@ -94,6 +94,11 @@ async fn boot_background_services(app: Arc<AppState>, start_http_server: bool) {
 
         loop {
             interval.tick().await;
+            let now = now_ms();
+            // Always drive scene crossfades & F8 DMX test sweeps independently of UI focus
+            let _ = app_fx.tick_active_fade(now).await;
+            let _ = app_fx.tick_dmx_test_sweep(now).await;
+
             let active = app_fx.has_any_active_playback().await;
             if !active {
                 if was_playing {
@@ -111,7 +116,7 @@ async fn boot_background_services(app: Arc<AppState>, start_http_server: bool) {
                 continue;
             }
 
-            let output = compute_blended_output_frame(&app_fx, now_ms()).await;
+            let output = compute_blended_output_frame(&app_fx, now).await;
             app_fx.rebuild_and_send_dmx(Some(&output)).await;
 
             frame_counter += 1;
@@ -124,12 +129,17 @@ async fn boot_background_services(app: Arc<AppState>, start_http_server: bool) {
         }
     });
 
-    // 1 Hz Art-Net keepalive
+    // 1 Hz Art-Net keepalive + periodic off-thread network interface cache refresh
     let app_ka = Arc::clone(&app);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(KEEPALIVE_INTERVAL_MS));
+        let mut tick_count: u64 = 0;
         loop {
             interval.tick().await;
+            tick_count += 1;
+            if tick_count % 10 == 0 {
+                app_ka.refresh_network_cache().await;
+            }
             let should_send = {
                 let art = app_ka.artnet.read().await;
                 art.config.enabled && art.config.keepalive && art.socket_ready
@@ -220,6 +230,10 @@ fn main() -> eframe::Result<()> {
     }
     let native_options = eframe::NativeOptions {
         viewport,
+        // Disable vsync so Windows DWM/WGL never stalls SwapBuffers indefinitely
+        // when the window is minimized, occluded, or loses foreground focus.
+        // Frame pacing is handled smoothly by request_repaint_after().
+        vsync: false,
         ..Default::default()
     };
 

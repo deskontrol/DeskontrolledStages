@@ -1,4 +1,5 @@
 use crate::dmx::{resolve_fixture_gdtf, DMX_UNIVERSE_SIZE};
+use crate::state::DmxTestOverride;
 use crate::types::{now_ms, ArtNetStatus, FixtureConfig, GdtfFixtureDefinition};
 use crate::ui::theme::{
     stages_font, DS_CYAN, MA_AMBER, MA_BORDER, MA_BORDER_STRONG, MA_CYAN, MA_DIM, MA_GREEN,
@@ -12,12 +13,8 @@ use eframe::egui::{
 use std::collections::BTreeSet;
 
 pub enum DmxTestAction {
-    /// Push updated raw DMX override state immediately over Art-Net.
-    ApplyTestOutput {
-        active: bool,
-        universe: u16,
-        channels: [u8; DMX_UNIVERSE_SIZE],
-    },
+    /// Push full raw DMX override + sweep settings immediately to the Tokio engine.
+    ApplyTestOutput(DmxTestOverride),
     /// Stop test override and restore live show DMX immediately.
     ExitTestMode,
     /// Navigate directly to F6 Patch / Net to adjust Art-Net IP or enable output.
@@ -78,6 +75,36 @@ impl DmxTestUiState {
         if !self.universe_initialized {
             self.universe = default_universe.min(32767);
             self.universe_initialized = true;
+        }
+    }
+
+    pub fn to_override(&self) -> DmxTestOverride {
+        DmxTestOverride {
+            active: self.active,
+            universe: self.universe,
+            channels: self.channels,
+            sweep_running: self.sweep_running,
+            sweep_start_ch: self.sweep_start_ch,
+            sweep_end_ch: self.sweep_end_ch,
+            sweep_interval_ms: self.sweep_interval_ms,
+            sweep_keep_previous: self.sweep_keep_previous,
+            sweep_loop: self.sweep_loop,
+            sweep_current_ch: self.sweep_current_ch,
+            test_level: self.test_level,
+            last_step_ms: self.last_step_ms,
+        }
+    }
+
+    pub fn sync_from_override(&mut self, ov: &DmxTestOverride) {
+        self.active = ov.active;
+        self.channels = ov.channels;
+        self.sweep_running = ov.sweep_running;
+        self.sweep_current_ch = ov.sweep_current_ch;
+        self.last_step_ms = ov.last_step_ms;
+        if self.sweep_running && self.sweep_follow_bank {
+            if let Some(ch) = ov.sweep_current_ch {
+                self.ensure_bank_for_channel(ch);
+            }
         }
     }
 
@@ -670,6 +697,7 @@ pub fn show_dmx_test_view(
                 if ui.add(play_btn).clicked() {
                     if state.sweep_running {
                         state.stop_sweep();
+                        dirty_output = true;
                     } else {
                         state.start_sweep(now);
                         dirty_output = true;
@@ -703,22 +731,35 @@ pub fn show_dmx_test_view(
                 {
                     state.sweep_running = false;
                     state.sweep_current_ch = None;
+                    dirty_output = true;
                 }
 
                 ui.separator();
 
                 // Time between channels (ms)
                 ui.label(egui::RichText::new("Tiempo:").size(10.2).color(MA_MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut state.sweep_interval_ms)
-                        .range(50..=5000)
-                        .speed(10.0)
-                        .suffix(" ms"),
-                );
-                ui.add_sized(
-                    [88.0, 18.0],
-                    egui::Slider::new(&mut state.sweep_interval_ms, 50..=3000).show_value(false),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut state.sweep_interval_ms)
+                            .range(50..=5000)
+                            .speed(10.0)
+                            .suffix(" ms"),
+                    )
+                    .changed()
+                    && (state.active || state.sweep_running)
+                {
+                    dirty_output = true;
+                }
+                if ui
+                    .add_sized(
+                        [88.0, 18.0],
+                        egui::Slider::new(&mut state.sweep_interval_ms, 50..=3000).show_value(false),
+                    )
+                    .changed()
+                    && (state.active || state.sweep_running)
+                {
+                    dirty_output = true;
+                }
                 for (ms, lbl) in [(100u32, "0.1s"), (250, "0.25s"), (500, "0.5s"), (1000, "1s"), (2000, "2s")] {
                     let sel = state.sweep_interval_ms == ms;
                     if ui
@@ -726,6 +767,9 @@ pub fn show_dmx_test_view(
                         .clicked()
                     {
                         state.sweep_interval_ms = ms;
+                        if state.active || state.sweep_running {
+                            dirty_output = true;
+                        }
                     }
                 }
 
@@ -749,6 +793,9 @@ pub fn show_dmx_test_view(
                     .clicked()
                 {
                     state.sweep_keep_previous = false;
+                    if state.active || state.sweep_running {
+                        dirty_output = true;
+                    }
                 }
                 let keep_sel = state.sweep_keep_previous;
                 if ui
@@ -767,6 +814,9 @@ pub fn show_dmx_test_view(
                     .clicked()
                 {
                     state.sweep_keep_previous = true;
+                    if state.active || state.sweep_running {
+                        dirty_output = true;
+                    }
                 }
             });
 
@@ -776,22 +826,37 @@ pub fn show_dmx_test_view(
                 ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
 
                 ui.label(egui::RichText::new("Rango:").size(10.0).color(MA_MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut state.sweep_start_ch)
-                        .range(1..=512)
-                        .prefix("CH "),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut state.sweep_start_ch)
+                            .range(1..=512)
+                            .prefix("CH "),
+                    )
+                    .changed()
+                    && (state.active || state.sweep_running)
+                {
+                    dirty_output = true;
+                }
                 ui.label(egui::RichText::new("→").size(10.0).color(MA_DIM));
-                ui.add(
-                    egui::DragValue::new(&mut state.sweep_end_ch)
-                        .range(1..=512)
-                        .prefix("CH "),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut state.sweep_end_ch)
+                            .range(1..=512)
+                            .prefix("CH "),
+                    )
+                    .changed()
+                    && (state.active || state.sweep_running)
+                {
+                    dirty_output = true;
+                }
                 for (a, b, lbl) in [(1u16, 16u16, "1-16"), (1, 32, "1-32"), (1, 64, "1-64"), (1, 128, "1-128"), (1, 512, "1-512")] {
                     let sel = state.sweep_start_ch == a && state.sweep_end_ch == b;
                     if ui.selectable_label(sel, egui::RichText::new(lbl).size(9.5)).clicked() {
                         state.sweep_start_ch = a;
                         state.sweep_end_ch = b;
+                        if state.active || state.sweep_running {
+                            dirty_output = true;
+                        }
                     }
                 }
 
@@ -804,6 +869,9 @@ pub fn show_dmx_test_view(
                     .changed()
                 {
                     state.test_level = lvl_f.clamp(1, 255) as u8;
+                    if state.active || state.sweep_running {
+                        dirty_output = true;
+                    }
                 }
                 ui.label(
                     egui::RichText::new(format!("{} ({}%)", state.test_level, ((state.test_level as f32 / 255.0) * 100.0).round() as u8))
@@ -813,7 +881,13 @@ pub fn show_dmx_test_view(
                 );
 
                 ui.separator();
-                ui.checkbox(&mut state.sweep_loop, egui::RichText::new("Bucle").size(10.0));
+                if ui
+                    .checkbox(&mut state.sweep_loop, egui::RichText::new("Bucle").size(10.0))
+                    .changed()
+                    && (state.active || state.sweep_running)
+                {
+                    dirty_output = true;
+                }
                 ui.checkbox(&mut state.sweep_follow_bank, egui::RichText::new("Seguir canal").size(10.0));
 
                 // Progress indicator
@@ -1136,11 +1210,7 @@ pub fn show_dmx_test_view(
         });
 
     if dirty_output && action.is_none() {
-        action = Some(DmxTestAction::ApplyTestOutput {
-            active: state.active,
-            universe: state.universe,
-            channels: state.channels,
-        });
+        action = Some(DmxTestAction::ApplyTestOutput(state.to_override()));
     }
 
     action
